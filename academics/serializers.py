@@ -430,6 +430,7 @@ class AssignmentSubmissionSerializer(serializers.ModelSerializer):
         required=False,
         source="attachment",
     )
+    attachment_details = serializers.SerializerMethodField()
 
     class Meta:
         model = AssignmentSubmission
@@ -441,6 +442,7 @@ class AssignmentSubmissionSerializer(serializers.ModelSerializer):
             "text_answer",
             "attachment",
             "attachment_file_id",
+            "attachment_details",
             "marks_obtained",
             "feedback",
             "graded_by",
@@ -450,13 +452,28 @@ class AssignmentSubmissionSerializer(serializers.ModelSerializer):
             "student",
             "submitted_at",
             "attachment",
-            "marks_obtained",
-            "feedback",
             "graded_by",
             "graded_at",
         )
 
+    def get_attachment_details(self, obj):
+        if not obj.attachment:
+            return None
+        return {
+            "id": obj.attachment.id,
+            "original_filename": obj.attachment.original_filename,
+            "url": obj.attachment.url,
+            "mime_type": obj.attachment.mime_type,
+        }
+
     def validate(self, attrs):
+        # marks_obtained/feedback are only settable on update (instructor
+        # grading, gated by COURSES_MANAGE at the view level) — never on the
+        # student's initial create.
+        if self.instance is None:
+            attrs.pop("marks_obtained", None)
+            attrs.pop("feedback", None)
+
         assignment = attrs.get("assignment") or getattr(self.instance, "assignment", None)
 
         request = self.context.get("request")
