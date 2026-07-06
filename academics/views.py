@@ -1,16 +1,93 @@
 from django.utils.timezone import now
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.decorators import action
+from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.viewsets import ModelViewSet
 from rest_framework.filters import SearchFilter, OrderingFilter
+from rest_framework import generics, serializers as drf_serializers, status
+from rest_framework.response import Response
 
-from academics.models import AcademicTerm, Course, CourseOffering, CourseEnrollment, ClassRoutine, ClassSession, \
-    Attendance, Assignment, AssignmentSubmission, Assessment, AssessmentResult, CourseResult
+from academics.models import AcademicTerm, Course, CourseOffering, CourseEnrollment, WeeklyRoutine, RoutineSlot, \
+    ClassSession, Attendance, Assignment, AssignmentSubmission, Assessment, AssessmentResult, CourseResult
 from accounts.permissions import HasPermissionCode
+from academics.permissions import IsCourseOfferingInstructor
 from .serializers import AcademicTermSerializer, CourseSerializer, CourseOfferingSerializer, \
-    CourseEnrollmentSerializer, ClassRoutineSerializer, ClassSessionSerializer, \
-    AttendanceSerializer, AssignmentSerializer, AssignmentSubmissionSerializer, AssessmentSerializer, \
-    AssessmentResultSerializer, CourseResultSerializer
-from .services import AcademicTermService
+    CourseEnrollmentSerializer, WeeklyRoutineSerializer, RoutineSlotSerializer, GenerateSessionsSerializer, \
+    ClassSessionSerializer, AttendanceSerializer, AssignmentSerializer, AssignmentSubmissionSerializer, \
+    AssessmentSerializer, AssessmentResultSerializer, CourseResultSerializer
+from .services import AcademicTermService, RoutineSessionGenerator
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Student: My Enrolled Courses
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _InlineCourseSerializer(drf_serializers.ModelSerializer):
+    """Minimal course data embedded in the enrolled-courses response."""
+    class Meta:
+        model = Course
+        fields = [
+            "id", "code", "title", "description",
+            "thumbnail_url", "level", "category",
+            "is_active", "is_published", "order",
+        ]
+
+
+class _InlineOfferingSerializer(drf_serializers.ModelSerializer):
+    """Minimal offering data embedded in the enrolled-courses response."""
+    course = _InlineCourseSerializer(read_only=True)
+
+    class Meta:
+        model = CourseOffering
+        fields = [
+            "id", "course", "academic_term",
+            "section_code", "mode", "start_date", "end_date", "status",
+        ]
+
+
+class _MyEnrolledCourseSerializer(drf_serializers.ModelSerializer):
+    """Serializer for the my-courses endpoint. Returns enrollment + nested offering + course."""
+    course_offering = _InlineOfferingSerializer(read_only=True)
+
+    class Meta:
+        model = CourseEnrollment
+        fields = [
+            "id",
+            "course_offering",
+            "enrollment_date",
+            "status",
+            "enrollment_source",
+            "remarks",
+            "created_at",
+        ]
+
+
+class MyEnrolledCoursesView(generics.ListAPIView):
+    """
+    GET /api/academics/my-courses/
+
+    Returns all course enrollments for the authenticated student.
+
+    Query params:
+      - status (optional): Filter by enrollment status.
+        Values: active | pending | completed | dropped | failed
+        Default: returns only `active` enrollments.
+    """
+    serializer_class = _MyEnrolledCourseSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        user = self.request.user
+        status_filter = self.request.query_params.get("status", "active")
+        qs = CourseEnrollment.objects.filter(
+            student=user,
+        ).select_related(
+            "course_offering",
+            "course_offering__course",
+            "course_offering__academic_term",
+        )
+        if status_filter and status_filter.lower() not in ["all", "any", ""]:
+            qs = qs.filter(status=status_filter.lower())
+        return qs.order_by("-created_at")
 
 
 class AcademicTermViewSet(ModelViewSet):
@@ -75,6 +152,11 @@ class CourseViewSet(ModelViewSet):
     }
     permission_classes = [IsAuthenticated, HasPermissionCode]
 
+    def get_permissions(self):
+        if self.action in ["list", "retrieve"]:
+            return [AllowAny()]
+        return [permission() for permission in self.permission_classes]
+
     def get_queryset(self):
         user = self.request.user
         if user.is_superuser:
@@ -96,7 +178,7 @@ class CourseViewSet(ModelViewSet):
 
 class CourseOfferingViewSet(ModelViewSet):
     serializer_class = CourseOfferingSerializer
-    permission_classes = [IsAuthenticated, HasPermissionCode]
+    permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permission = "COURSES_OFFER"
 
@@ -104,6 +186,9 @@ class CourseOfferingViewSet(ModelViewSet):
     search_fields = ["course__title", "course__code", "section_code"]
     ordering_fields = ["created_at", "start_date"]
     ordering = ["-created_at"]
+
+    def get_course_offering_for_object(self, obj):
+        return obj
 
     def get_queryset(self):
         user = self.request.user
@@ -192,9 +277,95 @@ class CourseEnrollmentViewSet(ModelViewSet):
     def perform_update(self, serializer):
         serializer.save(updated_by=self.request.user)
 
-class ClassRoutineViewSet(ModelViewSet):
-    serializer_class = ClassRoutineSerializer
+class WeeklyRoutineViewSet(ModelViewSet):
+    """
+    A single standard weekly class routine per academic term.
+
+    Extra actions:
+      POST /weekly-routines/{id}/generate-sessions/
+        Generates `ClassSession` rows for the routine (or a specific
+        part of it) over a date range.
+        Body (all optional): start_date, end_date, slot_ids,
+        course_offering_ids, weekdays, overwrite.
+    """
+    serializer_class = WeeklyRoutineSerializer
     permission_classes = [IsAuthenticated, HasPermissionCode]
+
+    required_permissions = {
+        "GET": "COURSES_VIEW",
+        "POST": "COURSES_MANAGE",
+        "PUT": "COURSES_MANAGE",
+        "PATCH": "COURSES_MANAGE",
+        "DELETE": "COURSES_MANAGE",
+    }
+
+    filter_backends = [OrderingFilter]
+    ordering_fields = ["academic_term__start_date", "created_at"]
+    ordering = ["-academic_term__start_date"]
+
+    def get_queryset(self):
+        user = self.request.user
+        qs = WeeklyRoutine.objects.select_related("academic_term").prefetch_related(
+            "slots", "slots__course_offering", "slots__course_offering__course"
+        )
+
+        if user.is_superuser:
+            return qs
+
+        if user.has_role_code("student"):
+            return qs.filter(
+                slots__course_offering__enrollments__student=user
+            ).distinct()
+
+        return qs.filter(academic_term__institution=user.institution)
+
+    def perform_create(self, serializer):
+        serializer.save(
+            created_by=self.request.user,
+            updated_by=self.request.user
+        )
+
+    def perform_update(self, serializer):
+        serializer.save(updated_by=self.request.user)
+
+    @action(detail=True, methods=["post"], url_path="generate-sessions")
+    def generate_sessions(self, request, pk=None):
+        weekly_routine = self.get_object()
+
+        params = GenerateSessionsSerializer(data=request.data)
+        params.is_valid(raise_exception=True)
+        data = params.validated_data
+
+        result = RoutineSessionGenerator.generate_for_routine(
+            weekly_routine,
+            start_date=data.get("start_date"),
+            end_date=data.get("end_date"),
+            slot_ids=data.get("slot_ids"),
+            course_offering_ids=data.get("course_offering_ids"),
+            weekdays=data.get("weekdays"),
+            overwrite=data.get("overwrite", False),
+        )
+
+        return Response({
+            "created_count": len(result["created"]),
+            "updated_count": len(result["updated"]),
+            "skipped_count": len(result["skipped"]),
+            "created": ClassSessionSerializer(result["created"], many=True).data,
+        }, status=status.HTTP_200_OK)
+
+
+class RoutineSlotViewSet(ModelViewSet):
+    """
+    A single recurring weekday/time slot within a WeeklyRoutine.
+
+    Extra actions:
+      POST /routine-slots/{id}/generate-sessions/
+        Generates `ClassSession` rows for just this one slot over a
+        date range - use this to generate a specific part of the
+        routine instead of the whole term.
+    """
+    serializer_class = RoutineSlotSerializer
+    permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permissions = {
         "GET": "COURSES_VIEW",
@@ -208,27 +379,57 @@ class ClassRoutineViewSet(ModelViewSet):
     ordering_fields = ["weekday", "start_time"]
     ordering = ["weekday", "start_time"]
 
+    def get_course_offering_id_for_create(self, request):
+        return request.data.get("course_offering")
+
     def get_queryset(self):
         user = self.request.user
+        qs = RoutineSlot.objects.select_related(
+            "course_offering", "course_offering__course", "weekly_routine"
+        )
+
+        weekly_routine_id = self.request.query_params.get("weekly_routine")
+        if weekly_routine_id:
+            qs = qs.filter(weekly_routine_id=weekly_routine_id)
 
         if user.is_superuser:
-            return ClassRoutine.objects.select_related(
-                "course_offering"
-            )
+            return qs
 
         if user.has_role_code("student"):
-            return ClassRoutine.objects.filter(
+            return qs.filter(
                 course_offering__enrollments__student=user
             ).distinct()
 
-        return ClassRoutine.objects.filter(
+        return qs.filter(
             course_offering__institution=user.institution
-        ).select_related("course_offering")
+        )
+
+    @action(detail=True, methods=["post"], url_path="generate-sessions")
+    def generate_sessions(self, request, pk=None):
+        slot = self.get_object()
+
+        params = GenerateSessionsSerializer(data=request.data)
+        params.is_valid(raise_exception=True)
+        data = params.validated_data
+
+        result = RoutineSessionGenerator.generate_for_slot(
+            slot,
+            start_date=data.get("start_date"),
+            end_date=data.get("end_date"),
+            overwrite=data.get("overwrite", False),
+        )
+
+        return Response({
+            "created_count": len(result["created"]),
+            "updated_count": len(result["updated"]),
+            "skipped_count": len(result["skipped"]),
+            "created": ClassSessionSerializer(result["created"], many=True).data,
+        }, status=status.HTTP_200_OK)
 
 
 class ClassSessionViewSet(ModelViewSet):
     serializer_class = ClassSessionSerializer
-    permission_classes = [IsAuthenticated, HasPermissionCode]
+    permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permissions = {
         "GET": "COURSES_VIEW",
@@ -241,6 +442,9 @@ class ClassSessionViewSet(ModelViewSet):
     filter_backends = [OrderingFilter]
     ordering_fields = ["session_date"]
     ordering = ["-session_date"]
+
+    def get_course_offering_id_for_create(self, request):
+        return request.data.get("course_offering")
 
     def get_queryset(self):
         user = self.request.user
@@ -263,7 +467,7 @@ class ClassSessionViewSet(ModelViewSet):
 
 class AttendanceViewSet(ModelViewSet):
     serializer_class = AttendanceSerializer
-    permission_classes = [IsAuthenticated, HasPermissionCode]
+    permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permissions = {
         "GET": "COURSES_VIEW",
@@ -277,6 +481,18 @@ class AttendanceViewSet(ModelViewSet):
     search_fields = ["student__full_name", "student__username"]
     ordering_fields = ["created_at"]
     ordering = ["student__full_name"]
+
+    def get_course_offering_for_object(self, obj):
+        return obj.class_session.course_offering
+
+    def get_course_offering_id_for_create(self, request):
+        class_session_id = request.data.get("class_session")
+        if not class_session_id:
+            return None
+
+        return ClassSession.objects.filter(
+            pk=class_session_id
+        ).values_list("course_offering_id", flat=True).first()
 
     def get_queryset(self):
         user = self.request.user
@@ -320,7 +536,7 @@ class AttendanceViewSet(ModelViewSet):
 
 class AssignmentViewSet(ModelViewSet):
     serializer_class = AssignmentSerializer
-    permission_classes = [IsAuthenticated, HasPermissionCode]
+    permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permissions = {
         "GET": "COURSES_VIEW",
@@ -334,6 +550,9 @@ class AssignmentViewSet(ModelViewSet):
     search_fields = ["title"]
     ordering_fields = ["due_at", "created_at"]
     ordering = ["-due_at"]
+
+    def get_course_offering_id_for_create(self, request):
+        return request.data.get("course_offering")
 
     def get_queryset(self):
         user = self.request.user
@@ -362,7 +581,7 @@ class AssignmentViewSet(ModelViewSet):
 
 class AssignmentSubmissionViewSet(ModelViewSet):
     serializer_class = AssignmentSubmissionSerializer
-    permission_classes = [IsAuthenticated, HasPermissionCode]
+    permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permissions = {
         "GET": "COURSES_VIEW",
@@ -376,6 +595,9 @@ class AssignmentSubmissionViewSet(ModelViewSet):
     search_fields = ["student__full_name"]
     ordering_fields = ["submitted_at"]
     ordering = ["-submitted_at"]
+
+    def get_course_offering_for_object(self, obj):
+        return obj.assignment.course_offering
 
     def get_queryset(self):
         user = self.request.user
@@ -406,7 +628,7 @@ class AssignmentSubmissionViewSet(ModelViewSet):
 
 class AssessmentViewSet(ModelViewSet):
     serializer_class = AssessmentSerializer
-    permission_classes = [IsAuthenticated, HasPermissionCode]
+    permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permissions = {
         "GET": "COURSES_VIEW",
@@ -415,6 +637,9 @@ class AssessmentViewSet(ModelViewSet):
         "PATCH": "COURSES_MANAGE",
         "DELETE": "COURSES_MANAGE",
     }
+
+    def get_course_offering_id_for_create(self, request):
+        return request.data.get("course_offering")
 
     def get_queryset(self):
         user = self.request.user
@@ -434,7 +659,7 @@ class AssessmentViewSet(ModelViewSet):
 
 class AssessmentResultViewSet(ModelViewSet):
     serializer_class = AssessmentResultSerializer
-    permission_classes = [IsAuthenticated, HasPermissionCode]
+    permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permissions = {
         "GET": "COURSES_VIEW",
@@ -443,6 +668,18 @@ class AssessmentResultViewSet(ModelViewSet):
         "PATCH": "COURSES_MANAGE",
         "DELETE": "COURSES_MANAGE",
     }
+
+    def get_course_offering_for_object(self, obj):
+        return obj.assessment.course_offering
+
+    def get_course_offering_id_for_create(self, request):
+        assessment_id = request.data.get("assessment")
+        if not assessment_id:
+            return None
+
+        return Assessment.objects.filter(
+            pk=assessment_id
+        ).values_list("course_offering_id", flat=True).first()
 
     def get_queryset(self):
         user = self.request.user

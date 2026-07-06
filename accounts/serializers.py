@@ -1,3 +1,4 @@
+from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 from accounts.models import User, Role, Permission
 
@@ -20,6 +21,7 @@ class UserSerializer(serializers.ModelSerializer):
             "gender",
             "date_of_birth",
             "address",
+            "institution",
             "profile_photo",
             "emergency_contact_name",
             "emergency_contact_phone",
@@ -90,6 +92,60 @@ class UserSerializer(serializers.ModelSerializer):
             instance.roles.set(roles)
 
         return instance
+
+
+PROFILE_PHOTO_MAX_SIZE = 5 * 1024 * 1024
+
+
+class InitiateProfilePhotoUploadSerializer(serializers.Serializer):
+    filename = serializers.CharField(max_length=255)
+    content_type = serializers.CharField(max_length=100)
+    size_bytes = serializers.IntegerField(min_value=1)
+
+    def validate_content_type(self, value):
+        if not value.startswith("image/"):
+            raise serializers.ValidationError("Only image uploads are allowed.")
+        return value
+
+    def validate_size_bytes(self, value):
+        if value > PROFILE_PHOTO_MAX_SIZE:
+            raise serializers.ValidationError(
+                f"File exceeds the maximum allowed size of {PROFILE_PHOTO_MAX_SIZE} bytes."
+            )
+        return value
+
+
+class ConfirmProfilePhotoUploadSerializer(serializers.Serializer):
+    key = serializers.CharField(max_length=500)
+
+
+class ChangePasswordSerializer(serializers.Serializer):
+    old_password = serializers.CharField(write_only=True)
+    new_password = serializers.CharField(write_only=True)
+
+    def validate_old_password(self, value):
+        user = self.context["request"].user
+        if not user.check_password(value):
+            raise serializers.ValidationError("Old password is incorrect.")
+        return value
+
+    def validate_new_password(self, value):
+        validate_password(value, user=self.context["request"].user)
+        return value
+
+
+class ForgotPasswordSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+
+
+class ResetPasswordSerializer(serializers.Serializer):
+    uid = serializers.CharField()
+    token = serializers.CharField()
+    new_password = serializers.CharField(write_only=True)
+
+    def validate_new_password(self, value):
+        validate_password(value)
+        return value
 
 
 class RoleSerializer(serializers.ModelSerializer):

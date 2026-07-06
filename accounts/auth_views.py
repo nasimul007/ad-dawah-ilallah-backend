@@ -7,6 +7,7 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from rest_framework_simplejwt.settings import api_settings
 from django.conf import settings
 from .auth_serializers import AdDawahTokenObtainPairSerializer
+from utils.turnstile import verify_turnstile
 
 
 class LoginView(TokenObtainPairView):
@@ -14,6 +15,16 @@ class LoginView(TokenObtainPairView):
     serializer_class = AdDawahTokenObtainPairSerializer
 
     def post(self, request, *args, **kwargs):
+        # Verify Cloudflare Turnstile token
+        turnstile_token = request.data.get('cf_turnstile_response', '')
+        print("turnstile ", turnstile_token)
+        remote_ip = request.META.get('HTTP_X_FORWARDED_FOR', request.META.get('REMOTE_ADDR', ''))
+        if not verify_turnstile(turnstile_token, remote_ip):
+            return Response(
+                {"detail": "Security verification failed. Please complete the challenge."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
         serializer = self.get_serializer(data=request.data)
         
         try:

@@ -196,5 +196,71 @@
       "created_at": "2026-01-17T00:00:00Z",
       "updated_at": "2026-01-17T00:00:00Z"
     }
+  },
+  {
+    "model": "accounts.permission",
+    "pk": 19,
+    "fields": {
+      "code": "FUND_ACCOUNT_VIEW",
+      "module": "funds",
+      "description": "View fund accounts",
+      "created_at": "2026-06-25T00:00:00Z",
+      "updated_at": "2026-06-25T00:00:00Z"
+    }
+  },
+  {
+    "model": "accounts.permission",
+    "pk": 20,
+    "fields": {
+      "code": "FUND_ACCOUNT_MANAGE",
+      "module": "funds",
+      "description": "Create, update, delete fund accounts",
+      "created_at": "2026-06-25T00:00:00Z",
+      "updated_at": "2026-06-25T00:00:00Z"
+    }
+  },
+  {
+    "model": "accounts.permission",
+    "pk": 21,
+    "fields": {
+      "code": "TRANSACTION_VIEW",
+      "module": "funds",
+      "description": "View own branch transactions",
+      "created_at": "2026-06-25T00:00:00Z",
+      "updated_at": "2026-06-25T00:00:00Z"
+    }
+  },
+  {
+    "model": "accounts.permission",
+    "pk": 22,
+    "fields": {
+      "code": "TRANSACTION_VIEW_ALL",
+      "module": "funds",
+      "description": "View all transactions across all branches",
+      "created_at": "2026-06-25T00:00:00Z",
+      "updated_at": "2026-06-25T00:00:00Z"
+    }
+  },
+  {
+    "model": "accounts.permission",
+    "pk": 23,
+    "fields": {
+      "code": "TRANSACTION_CREATE",
+      "module": "funds",
+      "description": "Create new transactions (requests)",
+      "created_at": "2026-06-25T00:00:00Z",
+      "updated_at": "2026-06-25T00:00:00Z"
+    }
+  },
+  {
+    "model": "accounts.permission",
+    "pk": 24,
+    "fields": {
+      "code": "TRANSACTION_APPROVE",
+      "module": "funds",
+      "description": "Approve or reject transactions",
+      "created_at": "2026-06-25T00:00:00Z",
+      "updated_at": "2026-06-25T00:00:00Z"
+    }
   }
 ]

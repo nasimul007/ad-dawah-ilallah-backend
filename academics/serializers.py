@@ -1,7 +1,16 @@
 from django.utils.timezone import now
 from rest_framework import serializers
-from academics.models import AcademicTerm, Course, CourseInstructor, CourseOffering, CourseEnrollment, ClassRoutine, \
-    ClassSession, Attendance, Assignment, AssignmentSubmission, Assessment, AssessmentResult, CourseResult
+from academics.models import AcademicTerm, Course, CourseInstructor, CourseOffering, CourseEnrollment, \
+    WeeklyRoutine, RoutineSlot, ClassSession, Attendance, Assignment, AssignmentSubmission, Assessment, \
+    AssessmentResult, CourseResult
+from accounts.models import User
+from files.models import FileUpload
+
+
+class UserMinimalSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ["id", "username", "full_name", "email", "profile_photo"]
 
 
 class AcademicTermSerializer(serializers.ModelSerializer):
@@ -32,6 +41,8 @@ class AcademicTermSerializer(serializers.ModelSerializer):
 
 
 class CourseSerializer(serializers.ModelSerializer):
+    instructors_details = UserMinimalSerializer(source='instructors', many=True, read_only=True)
+
     class Meta:
         model = Course
         fields = [
@@ -44,24 +55,42 @@ class CourseSerializer(serializers.ModelSerializer):
             "category",
             "credit_hours",
             "default_duration_weeks",
+            "instructors",
+            "instructors_details",
+            "thumbnail_url",
             "is_active",
+            "is_published",
+            "order",
+            "syllabus",
+            "outline",
+            "roadmap",
+            "payment_details",
+            "class_routine_text",
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ("created_at", "updated_at")
+        read_only_fields = ("created_at", "updated_at", "instructors_details")
 
     def validate_code(self, value):
         return value.upper()
 
 
 class CourseInstructorSerializer(serializers.ModelSerializer):
+    user_id = serializers.IntegerField(source="user.id", read_only=True)
+    name = serializers.CharField(source="user.full_name", read_only=True)
+    profile_picture = serializers.CharField(source="user.profile_photo", read_only=True)
+
     class Meta:
         model = CourseInstructor
-        fields = ["id", "user", "role"]
+        fields = ["id", "user", "user_id", "name", "profile_picture", "role"]
+        read_only_fields = ("user_id", "name", "profile_picture")
 
 
 class CourseOfferingSerializer(serializers.ModelSerializer):
     instructors = CourseInstructorSerializer(many=True, required=False)
+    course_name = serializers.CharField(source="course.title", read_only=True)
+    academic_term_name = serializers.CharField(source="academic_term.name", read_only=True)
+    is_instructor = serializers.SerializerMethodField()
 
     class Meta:
         model = CourseOffering
@@ -78,11 +107,23 @@ class CourseOfferingSerializer(serializers.ModelSerializer):
             "coordinator",
             "primary_educator",
             "status",
+            "course_name",
+            "academic_term_name",
             "instructors",
+            "is_instructor",
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ("created_at", "updated_at")
+        read_only_fields = ("created_at", "updated_at", "is_instructor")
+
+    def get_is_instructor(self, obj):
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+
+        if not user or not user.is_authenticated:
+            return False
+
+        return obj.instructors.filter(user=user).exists()
 
     def validate(self, attrs):
         start = attrs.get("start_date")
@@ -145,6 +186,11 @@ class CourseEnrollmentSerializer(serializers.ModelSerializer):
             "updated_at",
         )
 
+    def to_representation(self, instance):
+        representation = super().to_representation(instance)
+        representation["student"] = UserMinimalSerializer(instance.student).data
+        return representation
+
     def validate(self, attrs):
         course_offering = attrs.get("course_offering")
         student = attrs.get("student")
@@ -166,13 +212,23 @@ class CourseEnrollmentSerializer(serializers.ModelSerializer):
         return attrs
 
 
-class ClassRoutineSerializer(serializers.ModelSerializer):
+class RoutineSlotSerializer(serializers.ModelSerializer):
+    course_code = serializers.CharField(source="course_offering.course.code", read_only=True)
+    course_title = serializers.CharField(source="course_offering.course.title", read_only=True)
+    section_code = serializers.CharField(source="course_offering.section_code", read_only=True)
+    weekday_display = serializers.CharField(source="get_weekday_display", read_only=True)
+
     class Meta:
-        model = ClassRoutine
+        model = RoutineSlot
         fields = [
             "id",
+            "weekly_routine",
             "course_offering",
+            "course_code",
+            "course_title",
+            "section_code",
             "weekday",
+            "weekday_display",
             "start_time",
             "end_time",
             "class_type",
@@ -182,9 +238,89 @@ class ClassRoutineSerializer(serializers.ModelSerializer):
         ]
 
     def validate(self, attrs):
-        if attrs["start_time"] >= attrs["end_time"]:
+        weekly_routine = attrs.get("weekly_routine") or getattr(self.instance, "weekly_routine", None)
+        course_offering = attrs.get("course_offering") or getattr(self.instance, "course_offering", None)
+        weekday = attrs.get("weekday", getattr(self.instance, "weekday", None))
+        start_time = attrs.get("start_time", getattr(self.instance, "start_time", None))
+        end_time = attrs.get("end_time", getattr(self.instance, "end_time", None))
+        location = attrs.get("location", getattr(self.instance, "location", None))
+
+        if start_time and end_time and start_time >= end_time:
             raise serializers.ValidationError(
                 "End time must be after start time."
+            )
+
+        if weekly_routine and course_offering:
+            if course_offering.academic_term_id != weekly_routine.academic_term_id:
+                raise serializers.ValidationError(
+                    "Course offering does not belong to this routine's academic term."
+                )
+
+        if weekly_routine and weekday is not None and start_time and end_time:
+            overlapping = RoutineSlot.objects.filter(
+                weekly_routine=weekly_routine,
+                weekday=weekday,
+                start_time__lt=end_time,
+                end_time__gt=start_time,
+            )
+            if self.instance:
+                overlapping = overlapping.exclude(pk=self.instance.pk)
+
+            if overlapping.filter(course_offering=course_offering).exists():
+                raise serializers.ValidationError(
+                    "This course offering already has an overlapping slot on this weekday."
+                )
+
+            if location and overlapping.filter(location=location).exists():
+                raise serializers.ValidationError(
+                    f"Location '{location}' is already booked for an overlapping time on this weekday."
+                )
+
+        return attrs
+
+
+class WeeklyRoutineSerializer(serializers.ModelSerializer):
+    academic_term_name = serializers.CharField(source="academic_term.name", read_only=True)
+    slots = RoutineSlotSerializer(many=True, read_only=True)
+    slots_count = serializers.IntegerField(source="slots.count", read_only=True)
+
+    class Meta:
+        model = WeeklyRoutine
+        fields = [
+            "id",
+            "academic_term",
+            "academic_term_name",
+            "name",
+            "is_published",
+            "slots",
+            "slots_count",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ("created_at", "updated_at")
+
+
+class GenerateSessionsSerializer(serializers.Serializer):
+    start_date = serializers.DateField(required=False)
+    end_date = serializers.DateField(required=False)
+    slot_ids = serializers.ListField(
+        child=serializers.IntegerField(), required=False, allow_empty=True
+    )
+    course_offering_ids = serializers.ListField(
+        child=serializers.IntegerField(), required=False, allow_empty=True
+    )
+    weekdays = serializers.ListField(
+        child=serializers.IntegerField(min_value=0, max_value=6), required=False, allow_empty=True
+    )
+    overwrite = serializers.BooleanField(default=False, required=False)
+
+    def validate(self, attrs):
+        start = attrs.get("start_date")
+        end = attrs.get("end_date")
+
+        if start and end and start > end:
+            raise serializers.ValidationError(
+                "End date must be after start date."
             )
         return attrs
 
@@ -195,6 +331,7 @@ class ClassSessionSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "course_offering",
+            "routine_slot",
             "session_date",
             "start_time",
             "end_time",
@@ -203,6 +340,7 @@ class ClassSessionSerializer(serializers.ModelSerializer):
             "recording_url",
             "notes",
         ]
+        read_only_fields = ("routine_slot",)
 
     def validate(self, attrs):
         start = attrs.get("start_time")
@@ -283,6 +421,16 @@ class AssignmentSerializer(serializers.ModelSerializer):
 
 
 class AssignmentSubmissionSerializer(serializers.ModelSerializer):
+    # Write-only: id of a `FileUpload` created via the /api/files/ presigned
+    # upload flow (used_for="assignment_submission"). Replaces `attachment`
+    # on save once ownership/entity checks pass.
+    attachment_file_id = serializers.PrimaryKeyRelatedField(
+        queryset=FileUpload.objects.all(),
+        write_only=True,
+        required=False,
+        source="attachment",
+    )
+
     class Meta:
         model = AssignmentSubmission
         fields = [
@@ -292,13 +440,16 @@ class AssignmentSubmissionSerializer(serializers.ModelSerializer):
             "submitted_at",
             "text_answer",
             "attachment",
+            "attachment_file_id",
             "marks_obtained",
             "feedback",
             "graded_by",
             "graded_at",
         ]
         read_only_fields = (
+            "student",
             "submitted_at",
+            "attachment",
             "marks_obtained",
             "feedback",
             "graded_by",
@@ -306,26 +457,45 @@ class AssignmentSubmissionSerializer(serializers.ModelSerializer):
         )
 
     def validate(self, attrs):
-        assignment = attrs.get("assignment")
-        student = attrs.get("student")
+        assignment = attrs.get("assignment") or getattr(self.instance, "assignment", None)
 
-        # Ensure student is enrolled
-        is_enrolled = CourseEnrollment.objects.filter(
-            course_offering=assignment.course_offering,
-            student=student,
-            status__in=["pending", "active", "completed"],
-        ).exists()
+        request = self.context.get("request")
+        student = getattr(self.instance, "student", None) or (
+            request.user if request else None
+        )
 
-        if not is_enrolled:
-            raise serializers.ValidationError(
-                "Student is not enrolled in this course offering."
-            )
+        # These checks only apply when creating (or changing the assignment on
+        # update, which isn't actually allowed by read/write rules but is kept
+        # defensive here).
+        if assignment and student:
+            is_enrolled = CourseEnrollment.objects.filter(
+                course_offering=assignment.course_offering,
+                student=student,
+                status__in=["pending", "active", "completed"],
+            ).exists()
 
-        # Due date check
-        if assignment.due_at < now() and not assignment.allow_late_submission:
-            raise serializers.ValidationError(
-                "Assignment submission deadline has passed."
-            )
+            if not is_enrolled:
+                raise serializers.ValidationError(
+                    "Student is not enrolled in this course offering."
+                )
+
+            # Due date check
+            if assignment.due_at < now() and not assignment.allow_late_submission:
+                raise serializers.ValidationError(
+                    "Assignment submission deadline has passed."
+                )
+
+        attachment = attrs.get("attachment")
+        if attachment is not None and assignment is not None:
+            if (
+                attachment.used_for != "assignment_submission"
+                or attachment.entity_id != assignment.id
+                or attachment.status != FileUpload.STATUS_UPLOADED
+                or (request and attachment.owner_id != request.user.id)
+            ):
+                raise serializers.ValidationError(
+                    {"attachment_file_id": "This file was not uploaded for this assignment."}
+                )
 
         return attrs
 
@@ -338,9 +508,20 @@ class AssessmentSerializer(serializers.ModelSerializer):
 
 
 class AssessmentResultSerializer(serializers.ModelSerializer):
+    assessment_details = AssessmentSerializer(source="assessment", read_only=True)
+
     class Meta:
         model = AssessmentResult
-        fields = "__all__"
+        fields = [
+            "id",
+            "assessment",
+            "assessment_details",
+            "enrollment",
+            "marks_obtained",
+            "remarks",
+            "graded_by",
+            "created_at",
+        ]
         read_only_fields = ("created_at",)
 
 

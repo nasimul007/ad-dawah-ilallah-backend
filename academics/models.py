@@ -45,10 +45,18 @@ class AcademicTerm(models.Model):
 
 
 class Course(models.Model):
+    """
+    Main academic course model.
+
+    This model now also serves as the backing model for the learning
+    modules/courses API (previously `courses.Course`), so it includes
+    a few presentation / ordering fields as well.
+    """
+
     institution = models.ForeignKey(
         Institution,
         on_delete=models.CASCADE,
-        related_name="courses"
+        related_name="courses",
     )
     code = models.CharField(max_length=50)
     title = models.CharField(max_length=150)
@@ -56,12 +64,54 @@ class Course(models.Model):
     level = models.CharField(max_length=50, blank=True, null=True)
     category = models.CharField(max_length=100, blank=True, null=True)
     credit_hours = models.DecimalField(
-        max_digits=4, decimal_places=1, blank=True, null=True
+        max_digits=4,
+        decimal_places=1,
+        blank=True,
+        null=True,
     )
     default_duration_weeks = models.PositiveIntegerField(
-        blank=True, null=True
+        blank=True,
+        null=True,
     )
+
+    # fields merged from the old `courses.Course` model so that
+    # modules / contents remain compatible
+    instructors = models.ManyToManyField(
+        User,
+        blank=True,
+        related_name="courses_taught",
+        help_text="Users who teach this course",
+    )
+    thumbnail_url = models.CharField(max_length=500, null=True, blank=True)
     is_active = models.BooleanField(default=True)
+    is_published = models.BooleanField(default=False)
+    order = models.IntegerField(
+        default=0,
+        help_text="Order in which course appears",
+    )
+
+    # Rich description fields for the public course detail page
+    syllabus = models.TextField(
+        blank=True, null=True,
+        help_text="Course syllabus / topics overview"
+    )
+    outline = models.TextField(
+        blank=True, null=True,
+        help_text="Detailed course outline (week-by-week or module-by-module)"
+    )
+    roadmap = models.TextField(
+        blank=True, null=True,
+        help_text="Learning roadmap / progression path"
+    )
+    payment_details = models.TextField(
+        blank=True, null=True,
+        help_text="Fees, payment plans, scholarships"
+    )
+    class_routine_text = models.TextField(
+        blank=True, null=True,
+        help_text="Human-readable class schedule / routine"
+    )
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     created_by = models.ForeignKey(
@@ -69,20 +119,20 @@ class Course(models.Model):
         null=True,
         blank=True,
         on_delete=models.SET_NULL,
-        related_name="+"
+        related_name="+",
     )
     updated_by = models.ForeignKey(
         User,
         null=True,
         blank=True,
         on_delete=models.SET_NULL,
-        related_name="+"
+        related_name="+",
     )
 
     class Meta:
         db_table = "courses"
         unique_together = ("institution", "code")
-        ordering = ["title"]
+        ordering = ["order", "title"]
 
     def __str__(self):
         return f"{self.code} - {self.title}"
@@ -287,7 +337,55 @@ class CourseEnrollment(models.Model):
         return f"{self.student.full_name} → {self.course_offering}"
 
 
-class ClassRoutine(models.Model):
+class WeeklyRoutine(models.Model):
+    """
+    A single standard weekly class routine for one academic term.
+
+    Every course offering running in the term gets its recurring
+    weekday/time slots attached here as `RoutineSlot` entries, so the
+    whole term has exactly one routine to look at instead of one
+    per course offering.
+    """
+
+    academic_term = models.OneToOneField(
+        AcademicTerm,
+        on_delete=models.CASCADE,
+        related_name="weekly_routine"
+    )
+
+    name = models.CharField(max_length=150, blank=True, null=True)
+
+    is_published = models.BooleanField(default=False)
+
+    # audit fields
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    created_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+"
+    )
+    updated_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+"
+    )
+
+    class Meta:
+        db_table = "weekly_routines"
+        ordering = ["-academic_term__start_date"]
+
+    def __str__(self):
+        return self.name or f"Weekly Routine - {self.academic_term.name}"
+
+
+class RoutineSlot(models.Model):
+    """A single recurring weekday/time slot inside a WeeklyRoutine."""
+
     WEEKDAY_CHOICES = (
         (0, "Sunday"),
         (1, "Monday"),
@@ -304,10 +402,16 @@ class ClassRoutine(models.Model):
         ("qa", "Q&A"),
     )
 
+    weekly_routine = models.ForeignKey(
+        WeeklyRoutine,
+        on_delete=models.CASCADE,
+        related_name="slots"
+    )
+
     course_offering = models.ForeignKey(
         CourseOffering,
         on_delete=models.CASCADE,
-        related_name="class_routines"
+        related_name="routine_slots"
     )
 
     weekday = models.PositiveSmallIntegerField(
@@ -333,8 +437,9 @@ class ClassRoutine(models.Model):
     youtube_link = models.URLField(blank=True, null=True)
 
     class Meta:
-        db_table = "class_routines"
+        db_table = "routine_slots"
         unique_together = (
+            "weekly_routine",
             "course_offering",
             "weekday",
             "start_time",
@@ -342,7 +447,7 @@ class ClassRoutine(models.Model):
         ordering = ["weekday", "start_time"]
 
     def __str__(self):
-        return f"{self.course_offering} | {self.get_weekday_display()}"
+        return f"{self.course_offering} | {self.get_weekday_display()} {self.start_time}"
 
 
 class ClassSession(models.Model):
@@ -356,6 +461,15 @@ class ClassSession(models.Model):
         CourseOffering,
         on_delete=models.CASCADE,
         related_name="class_sessions"
+    )
+
+    routine_slot = models.ForeignKey(
+        RoutineSlot,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="generated_sessions",
+        help_text="Routine slot this session was auto-generated from, if any."
     )
 
     session_date = models.DateField()

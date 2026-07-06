@@ -174,6 +174,19 @@ class TransactionViewSet(viewsets.ModelViewSet):
             created_by=self.request.user,
             status=TransactionStatus.PENDING
         )
+
+    def create(self, request, *args, **kwargs):
+        """Override create to return full TransactionSerializer in response."""
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        self.perform_create(serializer)
+        # Return full serializer so frontend gets account_name, created_by_name, etc.
+        full_serializer = TransactionSerializer(
+            serializer.instance,
+            context=self.get_serializer_context()
+        )
+        headers = self.get_success_headers(full_serializer.data)
+        return Response(full_serializer.data, status=status.HTTP_201_CREATED, headers=headers)
     
     @extend_schema(
         request=TransactionApprovalSerializer,

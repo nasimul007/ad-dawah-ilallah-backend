@@ -18,7 +18,7 @@ class User(AbstractBaseUser, PermissionsMixin):
     full_name = models.CharField(max_length=150)
     gender = models.CharField(max_length=10, null=True, blank=True)
     date_of_birth = models.DateField(null=True, blank=True)
-    profile_photo = models.CharField(max_length=255, null=True, blank=True)
+    profile_photo = models.CharField(max_length=500, null=True, blank=True)
 
     address = models.TextField(null=True, blank=True)
     emergency_contact_name = models.CharField(max_length=150, null=True, blank=True)

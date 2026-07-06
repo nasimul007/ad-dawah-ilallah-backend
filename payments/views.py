@@ -10,7 +10,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from courses.models import Course
+# from courses.models import Course
 from enrollments.models import Enrollment, EnrollmentKind, EnrollmentStatus
 from payments.models import PaymentKind, PaymentStatus, PaymentTransaction
 from payments.serializers import CheckoutSerializer, PaymentTransactionSerializer
