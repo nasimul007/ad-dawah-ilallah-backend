@@ -19,9 +19,13 @@ db.sqlite3
 db.sqlite3-journal
 /media
 /static
+/staticfiles
 
 # Environment variables
 .env
+.env.*
+!.env.example
+*.bak
 
 # Git
 .git/

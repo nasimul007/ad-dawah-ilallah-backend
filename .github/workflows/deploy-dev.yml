@@ -1,7 +1,9 @@
 name: Deploy to AWS Development (Zero Downtime)
 
+# Deploy only code that has landed on the branch. `pull_request` would run
+# this (with deploy secrets) for every PR, before review.
 on:
-  pull_request:
+  push:
     branches:
       - development
 

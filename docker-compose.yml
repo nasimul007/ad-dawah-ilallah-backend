@@ -1,27 +1,111 @@
-version: '3.8'
-
 services:
-  web:
-    image: di
-    container_name: ad_dawah_web
-    command: >
-      sh -c "python manage.py migrate &&
-             python manage.py runserver 0.0.0.0:8000"
+  db:
+    image: postgres:16-alpine
+    container_name: ad_dawah_db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=${DB_NAME:-ad_dawah}
+      - POSTGRES_USER=${DB_USER:-ad_dawah}
+      - POSTGRES_PASSWORD=${DB_PASSWORD:?DB_PASSWORD must be set in .env}
     volumes:
-      - .:/app
-      - static_volume:/app/static
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-ad_dawah} -d ${DB_NAME:-ad_dawah}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: ad_dawah_redis
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  web:
+    build: .
+    image: ad-dawah-backend
+    container_name: ad_dawah_web
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      # A local Postgres container has no TLS listener; the app default of
+      # "require" would refuse to connect. Override it for this stack.
+      - DB_SSLMODE=${DB_SSLMODE:-prefer}
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+    volumes:
+      - static_volume:/app/staticfiles
       - media_volume:/app/media
     ports:
-      - "8000:8000"
-    environment:
-      - DB_NAME=${DB_NAME:-ad_dawah}
-      - DB_USER=${DB_USER:-ad_dawah}
-      - DB_PASSWORD=${DB_PASSWORD:-123456}
-      - DB_HOST=${DB_HOST:-localhost}
-      - DB_PORT=${DB_PORT:-5432}
-      - DEBUG=${DEBUG:-True}
+      # Loopback only: on a VPS, nginx (TLS) is the public entry point and proxies
+      # to this port. Set WEB_BIND=0.0.0.0 only if nothing sits in front of it.
+      - "${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  celery_worker:
+    build: .
+    image: ad-dawah-backend
+    container_name: ad_dawah_celery_worker
     restart: unless-stopped
+    env_file: .env
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_SSLMODE=${DB_SSLMODE:-prefer}
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+    entrypoint: []
+    command: celery -A config worker --loglevel=info
+    volumes:
+      - media_volume:/app/media
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      # Gate on web's healthcheck so migrate/collectstatic (run by web's
+      # entrypoint) have already completed before celery touches the DB.
+      web:
+        condition: service_healthy
+
+  celery_beat:
+    build: .
+    image: ad-dawah-backend
+    container_name: ad_dawah_celery_beat
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_SSLMODE=${DB_SSLMODE:-prefer}
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+    entrypoint: []
+    # --schedule points at a writable, container-local path for the beat
+    # schedule file (celerybeat-schedule db) rather than /app, which is
+    # owned by the non-root "app" user but not guaranteed writable in every
+    # deployment; /tmp is always writable and is not persisted, which is
+    # fine because the schedule is derived from CELERY_BEAT_SCHEDULE in code.
+    command: celery -A config beat --loglevel=info --schedule=/tmp/celerybeat-schedule
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      web:
+        condition: service_healthy
 
 volumes:
+  postgres_data:
   static_volume:
   media_volume:

@@ -1,5 +1,7 @@
 from rest_framework import viewsets
-from rest_framework.permissions import AllowAny, IsAdminUser
+from rest_framework.permissions import AllowAny
+
+from accounts.permissions import CanManageContent, can_manage_content
 from rest_framework.filters import SearchFilter, OrderingFilter
 from django_filters.rest_framework import DjangoFilterBackend
 from .models import PublicCourse
@@ -23,17 +25,10 @@ class PublicCourseViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ['list', 'retrieve']:
             return [AllowAny()]
-        return [IsAdminUser()]
+        return [CanManageContent()]
 
     def get_queryset(self):
         user = self.request.user
-        is_admin = (
-            user and user.is_authenticated and (
-                user.is_staff or user.is_superuser or
-                getattr(user, 'username', None) == 'admin' or
-                (hasattr(user, 'roles') and user.roles.filter(code='admin').exists())
-            )
-        )
-        if is_admin:
+        if can_manage_content(user):
             return PublicCourse.objects.all()
         return PublicCourse.objects.filter(is_published=True)

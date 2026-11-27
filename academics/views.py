@@ -1,6 +1,7 @@
 from django.utils.timezone import now
+from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.decorators import action
-from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.viewsets import ModelViewSet
 from rest_framework.filters import SearchFilter, OrderingFilter
 from rest_framework import generics, serializers as drf_serializers, status
@@ -9,12 +10,33 @@ from rest_framework.response import Response
 from academics.models import AcademicTerm, Course, CourseOffering, CourseEnrollment, WeeklyRoutine, RoutineSlot, \
     ClassSession, Attendance, Assignment, AssignmentSubmission, Assessment, AssessmentResult, CourseResult
 from accounts.permissions import HasPermissionCode
+from accounts.scoping import user_scope, SCOPE_ALL, SCOPE_LEARNER
 from academics.permissions import IsCourseOfferingInstructor
 from .serializers import AcademicTermSerializer, CourseSerializer, CourseOfferingSerializer, \
     CourseEnrollmentSerializer, WeeklyRoutineSerializer, RoutineSlotSerializer, GenerateSessionsSerializer, \
     ClassSessionSerializer, AttendanceSerializer, AssignmentSerializer, AssignmentSubmissionSerializer, \
     AssessmentSerializer, AssessmentResultSerializer, CourseResultSerializer
 from .services import AcademicTermService, RoutineSessionGenerator
+from .filters import (
+    AcademicTermFilter, AssessmentFilter, AssessmentResultFilter, AssignmentFilter,
+    AssignmentSubmissionFilter, AttendanceFilter, ClassSessionFilter, CourseEnrollmentFilter,
+    CourseFilter, CourseOfferingFilter, CourseResultFilter, RoutineSlotFilter,
+)
+
+
+def _resolve_institution(user, serializer):
+    """
+    Institution for a new institution-owned row: whatever a platform admin
+    explicitly chose, otherwise the caller's own institution.
+    """
+    chosen = serializer.validated_data.get("institution")
+    if chosen is not None:
+        return chosen
+    if user.institution_id is None:
+        raise drf_serializers.ValidationError(
+            {"institution": "Your account is not assigned to an institution."}
+        )
+    return user.institution
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -92,7 +114,8 @@ class MyEnrolledCoursesView(generics.ListAPIView):
 
 class AcademicTermViewSet(ModelViewSet):
     serializer_class = AcademicTermSerializer
-    filter_backends = [SearchFilter, OrderingFilter]
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_class = AcademicTermFilter
 
     search_fields = ["name"]
     ordering_fields = ["start_date", "end_date", "created_at"]
@@ -110,9 +133,13 @@ class AcademicTermViewSet(ModelViewSet):
     def get_queryset(self):
         user = self.request.user
 
-        # superusers see all
-        if user.is_superuser:
+        # platform admins see all
+        scope = user_scope(user)
+        if scope == SCOPE_ALL:
             return AcademicTerm.objects.all()
+
+        if scope == SCOPE_LEARNER or not user.institution_id:
+            return AcademicTerm.objects.none()
 
         # institution-scoped
         return AcademicTerm.objects.filter(
@@ -121,6 +148,7 @@ class AcademicTermViewSet(ModelViewSet):
 
     def perform_create(self, serializer):
         term = serializer.save(
+            institution=_resolve_institution(self.request.user, serializer),
             created_by=self.request.user,
             updated_by=self.request.user
         )
@@ -137,7 +165,8 @@ class AcademicTermViewSet(ModelViewSet):
 
 class CourseViewSet(ModelViewSet):
     serializer_class = CourseSerializer
-    filter_backends = [SearchFilter, OrderingFilter]
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_class = CourseFilter
 
     search_fields = ["code", "title"]
     ordering_fields = ["title", "created_at"]
@@ -152,22 +181,29 @@ class CourseViewSet(ModelViewSet):
     }
     permission_classes = [IsAuthenticated, HasPermissionCode]
 
-    def get_permissions(self):
-        if self.action in ["list", "retrieve"]:
-            return [AllowAny()]
-        return [permission() for permission in self.permission_classes]
+    # NOTE: previously list/retrieve were AllowAny, but get_queryset() below
+    # unconditionally reads user.institution, which doesn't exist on
+    # AnonymousUser and would 500 every anonymous request. There's a
+    # dedicated public-facing app (`public_courses/`) for anonymous access,
+    # so this internal endpoint now simply requires authentication for all
+    # actions rather than special-casing list/retrieve.
 
     def get_queryset(self):
         user = self.request.user
-        if user.is_superuser:
-            return Course.objects.all()
+        scope = user_scope(user)
+        if scope == SCOPE_ALL:
+            return Course.objects.all().prefetch_related("instructors")
+
+        if scope == SCOPE_LEARNER or not user.institution_id:
+            return Course.objects.none()
 
         return Course.objects.filter(
             institution=user.institution
-        )
+        ).prefetch_related("instructors")
 
     def perform_create(self, serializer):
         serializer.save(
+            institution=_resolve_institution(self.request.user, serializer),
             created_by=self.request.user,
             updated_by=self.request.user
         )
@@ -182,7 +218,8 @@ class CourseOfferingViewSet(ModelViewSet):
 
     required_permission = "COURSES_OFFER"
 
-    filter_backends = [SearchFilter, OrderingFilter]
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_class = CourseOfferingFilter
     search_fields = ["course__title", "course__code", "section_code"]
     ordering_fields = ["created_at", "start_date"]
     ordering = ["-created_at"]
@@ -193,18 +230,22 @@ class CourseOfferingViewSet(ModelViewSet):
     def get_queryset(self):
         user = self.request.user
 
-        if user.is_superuser:
+        scope = user_scope(user)
+        if scope == SCOPE_ALL:
             return CourseOffering.objects.select_related(
                 "course", "academic_term"
-            )
+            ).prefetch_related("instructors__user")
+
+        if scope == SCOPE_LEARNER or not user.institution_id:
+            return CourseOffering.objects.none()
 
         return CourseOffering.objects.filter(
             institution=user.institution
-        ).select_related("course", "academic_term")
+        ).select_related("course", "academic_term").prefetch_related("instructors__user")
 
     def perform_create(self, serializer):
         serializer.save(
-            institution=self.request.user.institution,
+            institution=_resolve_institution(self.request.user, serializer),
             created_by=self.request.user,
             updated_by=self.request.user
         )
@@ -218,14 +259,15 @@ class CourseEnrollmentViewSet(ModelViewSet):
     permission_classes = [IsAuthenticated, HasPermissionCode]
 
     required_permissions = {
-        "GET": "COURSES_VIEW",
+        "GET": ["COURSES_VIEW", "LEARNER_ACCESS"],
         "POST": "COURSES_MANAGE",
         "PUT": "COURSES_MANAGE",
         "PATCH": "COURSES_MANAGE",
         "DELETE": "COURSES_MANAGE",
     }
 
-    filter_backends = [SearchFilter, OrderingFilter]
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_class = CourseEnrollmentFilter
     search_fields = [
         "student__full_name",
         "student__username",
@@ -238,8 +280,9 @@ class CourseEnrollmentViewSet(ModelViewSet):
     def get_queryset(self):
         user = self.request.user
 
-         # Superuser → everything
-        if user.is_superuser:
+        # Platform admin → everything
+        scope = user_scope(user)
+        if scope == SCOPE_ALL:
             return CourseEnrollment.objects.select_related(
                 "student",
                 "course_offering",
@@ -248,7 +291,7 @@ class CourseEnrollmentViewSet(ModelViewSet):
             )
 
         # student → only own enrollments
-        if user.has_role_code("student"):
+        if scope == SCOPE_LEARNER:
             return CourseEnrollment.objects.filter(
                 student=user
             ).select_related(
@@ -258,6 +301,9 @@ class CourseEnrollmentViewSet(ModelViewSet):
             )
 
         # Admin / coordinator / others → institution scope
+        if not user.institution_id:
+            return CourseEnrollment.objects.none()
+
         return CourseEnrollment.objects.filter(
             course_offering__institution=user.institution
         ).select_related(
@@ -292,7 +338,7 @@ class WeeklyRoutineViewSet(ModelViewSet):
     permission_classes = [IsAuthenticated, HasPermissionCode]
 
     required_permissions = {
-        "GET": "COURSES_VIEW",
+        "GET": ["COURSES_VIEW", "LEARNER_ACCESS"],
         "POST": "COURSES_MANAGE",
         "PUT": "COURSES_MANAGE",
         "PATCH": "COURSES_MANAGE",
@@ -309,13 +355,17 @@ class WeeklyRoutineViewSet(ModelViewSet):
             "slots", "slots__course_offering", "slots__course_offering__course"
         )
 
-        if user.is_superuser:
+        scope = user_scope(user)
+        if scope == SCOPE_ALL:
             return qs
 
-        if user.has_role_code("student"):
+        if scope == SCOPE_LEARNER:
             return qs.filter(
                 slots__course_offering__enrollments__student=user
             ).distinct()
+
+        if not user.institution_id:
+            return qs.none()
 
         return qs.filter(academic_term__institution=user.institution)
 
@@ -368,14 +418,15 @@ class RoutineSlotViewSet(ModelViewSet):
     permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permissions = {
-        "GET": "COURSES_VIEW",
+        "GET": ["COURSES_VIEW", "LEARNER_ACCESS"],
         "POST": "COURSES_MANAGE",
         "PUT": "COURSES_MANAGE",
         "PATCH": "COURSES_MANAGE",
         "DELETE": "COURSES_MANAGE",
     }
 
-    filter_backends = [OrderingFilter]
+    filter_backends = [DjangoFilterBackend, OrderingFilter]
+    filterset_class = RoutineSlotFilter
     ordering_fields = ["weekday", "start_time"]
     ordering = ["weekday", "start_time"]
 
@@ -392,13 +443,17 @@ class RoutineSlotViewSet(ModelViewSet):
         if weekly_routine_id:
             qs = qs.filter(weekly_routine_id=weekly_routine_id)
 
-        if user.is_superuser:
+        scope = user_scope(user)
+        if scope == SCOPE_ALL:
             return qs
 
-        if user.has_role_code("student"):
+        if scope == SCOPE_LEARNER:
             return qs.filter(
                 course_offering__enrollments__student=user
             ).distinct()
+
+        if not user.institution_id:
+            return qs.none()
 
         return qs.filter(
             course_offering__institution=user.institution
@@ -432,14 +487,15 @@ class ClassSessionViewSet(ModelViewSet):
     permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permissions = {
-        "GET": "COURSES_VIEW",
+        "GET": ["COURSES_VIEW", "LEARNER_ACCESS"],
         "POST": "COURSES_MANAGE",
         "PUT": "COURSES_MANAGE",
         "PATCH": "COURSES_MANAGE",
         "DELETE": "COURSES_MANAGE",
     }
 
-    filter_backends = [OrderingFilter]
+    filter_backends = [DjangoFilterBackend, OrderingFilter]
+    filterset_class = ClassSessionFilter
     ordering_fields = ["session_date"]
     ordering = ["-session_date"]
 
@@ -449,16 +505,20 @@ class ClassSessionViewSet(ModelViewSet):
     def get_queryset(self):
         user = self.request.user
 
-        if user.is_superuser:
+        scope = user_scope(user)
+        if scope == SCOPE_ALL:
             return ClassSession.objects.select_related(
                 "course_offering"
             )
 
         # Students → only their sessions
-        if user.has_role_code("student"):
+        if scope == SCOPE_LEARNER:
             return ClassSession.objects.filter(
                 course_offering__enrollments__student=user
             ).distinct()
+
+        if not user.institution_id:
+            return ClassSession.objects.none()
 
         return ClassSession.objects.filter(
             course_offering__institution=user.institution
@@ -470,14 +530,15 @@ class AttendanceViewSet(ModelViewSet):
     permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permissions = {
-        "GET": "COURSES_VIEW",
+        "GET": ["COURSES_VIEW", "LEARNER_ACCESS"],
         "POST": "COURSES_MANAGE",
         "PUT": "COURSES_MANAGE",
         "PATCH": "COURSES_MANAGE",
         "DELETE": "COURSES_MANAGE",
     }
 
-    filter_backends = [SearchFilter, OrderingFilter]
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_class = AttendanceFilter
     search_fields = ["student__full_name", "student__username"]
     ordering_fields = ["created_at"]
     ordering = ["student__full_name"]
@@ -497,8 +558,9 @@ class AttendanceViewSet(ModelViewSet):
     def get_queryset(self):
         user = self.request.user
 
-        # Superuser → everything
-        if user.is_superuser:
+        # Platform admin → everything
+        scope = user_scope(user)
+        if scope == SCOPE_ALL:
             return Attendance.objects.select_related(
                 "student",
                 "class_session",
@@ -506,7 +568,7 @@ class AttendanceViewSet(ModelViewSet):
             )
 
         # Student → only own attendance
-        if user.has_role_code("student"):
+        if scope == SCOPE_LEARNER:
             return Attendance.objects.filter(
                 student=user
             ).select_related(
@@ -515,6 +577,9 @@ class AttendanceViewSet(ModelViewSet):
             )
 
         # Admin / teacher → institution scope
+        if not user.institution_id:
+            return Attendance.objects.none()
+
         return Attendance.objects.filter(
             class_session__course_offering__institution=user.institution
         ).select_related(
@@ -539,14 +604,15 @@ class AssignmentViewSet(ModelViewSet):
     permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permissions = {
-        "GET": "COURSES_VIEW",
+        "GET": ["COURSES_VIEW", "LEARNER_ACCESS"],
         "POST": "COURSES_MANAGE",
         "PUT": "COURSES_MANAGE",
         "PATCH": "COURSES_MANAGE",
         "DELETE": "COURSES_MANAGE",
     }
 
-    filter_backends = [SearchFilter, OrderingFilter]
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_class = AssignmentFilter
     search_fields = ["title"]
     ordering_fields = ["due_at", "created_at"]
     ordering = ["-due_at"]
@@ -557,23 +623,30 @@ class AssignmentViewSet(ModelViewSet):
     def get_queryset(self):
         user = self.request.user
 
-        if user.is_superuser:
+        scope = user_scope(user)
+        if scope == SCOPE_ALL:
             return Assignment.objects.select_related("course_offering")
 
-        if user.has_role_code("student"):
+        if scope == SCOPE_LEARNER:
             return Assignment.objects.filter(
                 course_offering__enrollments__student=user
             ).distinct()
 
+        if not user.institution_id:
+            return Assignment.objects.none()
+
         return Assignment.objects.filter(
             course_offering__institution=user.institution
-        )
+        ).select_related("course_offering")
 
     def perform_create(self, serializer):
-        serializer.save(
+        assignment = serializer.save(
             created_by=self.request.user,
             updated_by=self.request.user
         )
+        # Tell enrolled students (gradebook owns the side effect).
+        from gradebook.grading import after_assignment_published
+        after_assignment_published(assignment, self.request.user, self.request)
 
     def perform_update(self, serializer):
         serializer.save(updated_by=self.request.user)
@@ -584,14 +657,15 @@ class AssignmentSubmissionViewSet(ModelViewSet):
     permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permissions = {
-        "GET": "COURSES_VIEW",
-        "POST": "COURSES_VIEW",     # students submit
+        "GET": ["COURSES_VIEW", "LEARNER_ACCESS"],
+        "POST": ["COURSES_VIEW", "LEARNER_ACCESS"],     # students submit
         "PUT": "COURSES_MANAGE",    # grading
         "PATCH": "COURSES_MANAGE",
         "DELETE": "COURSES_MANAGE",
     }
 
-    filter_backends = [SearchFilter, OrderingFilter]
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_class = AssignmentSubmissionFilter
     search_fields = ["student__full_name"]
     ordering_fields = ["submitted_at"]
     ordering = ["-submitted_at"]
@@ -602,36 +676,49 @@ class AssignmentSubmissionViewSet(ModelViewSet):
     def get_queryset(self):
         user = self.request.user
 
-        if user.is_superuser:
+        scope = user_scope(user)
+        if scope == SCOPE_ALL:
             return AssignmentSubmission.objects.select_related(
                 "student", "assignment"
             )
 
-        if user.has_role_code("student"):
+        if scope == SCOPE_LEARNER:
             return AssignmentSubmission.objects.filter(
                 student=user
-            ).select_related("assignment")
+            ).select_related("assignment", "attachment")
+
+        if not user.institution_id:
+            return AssignmentSubmission.objects.none()
 
         return AssignmentSubmission.objects.filter(
             assignment__course_offering__institution=user.institution
-        )
+        ).select_related("student", "assignment", "attachment")
 
     def perform_create(self, serializer):
         serializer.save(student=self.request.user)
 
     def perform_update(self, serializer):
-        serializer.save(
+        previous = serializer.instance.marks_obtained
+        submission = serializer.save(
             graded_by=self.request.user,
             graded_at=now()
         )
+        if submission.marks_obtained is not None and submission.marks_obtained != previous:
+            from gradebook.grading import after_submission_graded
+            from gradebook.models import RevisionRequest
+            RevisionRequest.objects.filter(submission=submission).delete()
+            after_submission_graded(submission, self.request.user, self.request, previous)
 
 
 class AssessmentViewSet(ModelViewSet):
     serializer_class = AssessmentSerializer
+    filter_backends = [DjangoFilterBackend, OrderingFilter]
+    filterset_class = AssessmentFilter
+    ordering = ["assessment_date"]
     permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permissions = {
-        "GET": "COURSES_VIEW",
+        "GET": ["COURSES_VIEW", "LEARNER_ACCESS"],
         "POST": "COURSES_MANAGE",
         "PUT": "COURSES_MANAGE",
         "PATCH": "COURSES_MANAGE",
@@ -644,25 +731,38 @@ class AssessmentViewSet(ModelViewSet):
     def get_queryset(self):
         user = self.request.user
 
-        if user.is_superuser:
+        scope = user_scope(user)
+        if scope == SCOPE_ALL:
             return Assessment.objects.all()
 
-        if user.has_role_code("student"):
+        if scope == SCOPE_LEARNER:
             return Assessment.objects.filter(
                 course_offering__enrollments__student=user
             ).distinct()
+
+        if not user.institution_id:
+            return Assessment.objects.none()
 
         return Assessment.objects.filter(
             course_offering__institution=user.institution
         )
 
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user, updated_by=self.request.user)
+
+    def perform_update(self, serializer):
+        serializer.save(updated_by=self.request.user)
+
 
 class AssessmentResultViewSet(ModelViewSet):
     serializer_class = AssessmentResultSerializer
+    filter_backends = [DjangoFilterBackend, OrderingFilter]
+    filterset_class = AssessmentResultFilter
+    ordering = ["-id"]
     permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
 
     required_permissions = {
-        "GET": "COURSES_VIEW",
+        "GET": ["COURSES_VIEW", "LEARNER_ACCESS"],
         "POST": "COURSES_MANAGE",
         "PUT": "COURSES_MANAGE",
         "PATCH": "COURSES_MANAGE",
@@ -684,27 +784,51 @@ class AssessmentResultViewSet(ModelViewSet):
     def get_queryset(self):
         user = self.request.user
 
-        if user.is_superuser:
+        scope = user_scope(user)
+        if scope == SCOPE_ALL:
             return AssessmentResult.objects.select_related(
                 "assessment", "enrollment"
             )
 
-        if user.has_role_code("student"):
+        if scope == SCOPE_LEARNER:
             return AssessmentResult.objects.filter(
                 enrollment__student=user
             )
 
+        if not user.institution_id:
+            return AssessmentResult.objects.none()
+
         return AssessmentResult.objects.filter(
             enrollment__course_offering__institution=user.institution
-        )
+        ).select_related("assessment", "enrollment")
+
+    def perform_create(self, serializer):
+        serializer.save(graded_by=self.request.user)
+
+    def perform_update(self, serializer):
+        serializer.save(graded_by=self.request.user)
 
 
 class CourseResultViewSet(ModelViewSet):
     serializer_class = CourseResultSerializer
-    permission_classes = [IsAuthenticated, HasPermissionCode]
+    filter_backends = [DjangoFilterBackend, OrderingFilter]
+    filterset_class = CourseResultFilter
+    ordering = ["-id"]
+    permission_classes = [IsAuthenticated, HasPermissionCode, IsCourseOfferingInstructor]
+
+    def get_course_offering_for_object(self, obj):
+        return obj.enrollment.course_offering
+
+    def get_course_offering_id_for_create(self, request):
+        enrollment_id = request.data.get("enrollment")
+        if not enrollment_id:
+            return None
+        return CourseEnrollment.objects.filter(
+            pk=enrollment_id
+        ).values_list("course_offering_id", flat=True).first()
 
     required_permissions = {
-        "GET": "COURSES_VIEW",
+        "GET": ["COURSES_VIEW", "LEARNER_ACCESS"],
         "POST": "COURSES_MANAGE",
         "PUT": "COURSES_MANAGE",
         "PATCH": "COURSES_MANAGE",
@@ -714,13 +838,18 @@ class CourseResultViewSet(ModelViewSet):
     def get_queryset(self):
         user = self.request.user
 
-        if user.is_superuser:
+        scope = user_scope(user)
+        if scope == SCOPE_ALL:
             return CourseResult.objects.all()
 
-        if user.has_role_code("student"):
+        if scope == SCOPE_LEARNER:
             return CourseResult.objects.filter(
-                enrollment__student=user
-            )
+                enrollment__student=user,
+                published_at__isnull=False,
+            ).select_related("enrollment")
+
+        if not user.institution_id:
+            return CourseResult.objects.none()
 
         return CourseResult.objects.filter(
             enrollment__course_offering__institution=user.institution

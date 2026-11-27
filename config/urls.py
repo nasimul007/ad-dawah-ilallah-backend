@@ -14,6 +14,7 @@ Including another URLconf
     1. Import the include() function: from django.urls import include, path
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
+from django.conf import settings
 from django.contrib import admin
 from django.urls import path, include
 from drf_spectacular.views import SpectacularAPIView, SpectacularRedocView, SpectacularSwaggerView
@@ -35,9 +36,20 @@ urlpatterns = [
     path("api/branches/", include("branches.urls")),
     path("api/public-courses/", include("public_courses.urls")),
     path("api/files/", include("files.urls")),
-
-    # swagger api docs:
-    path('api/schema/', SpectacularAPIView.as_view(), name='schema'),
-    path('api/schema/swagger-ui/', SpectacularSwaggerView.as_view(url_name='schema'), name='swagger-ui'),
-    path('api/schema/redoc/', SpectacularRedocView.as_view(url_name='schema'), name='redoc'),
+    path("api/exams/", include("exams.urls")),
+    path("api/gradebook/", include("gradebook.urls")),
+    path("api/catalog/", include("catalog.urls")),
+    path("api/learning/", include("learning.urls")),
+    path("api/engagement/", include("engagement.urls")),
+    path("api/analytics/", include("analytics.urls")),
 ]
+
+# Swagger/Redoc/schema publish the whole API surface, so only expose them
+# when explicitly enabled (see settings.EXPOSE_API_DOCS). SERVE_PERMISSIONS
+# also restricts them to staff when DEBUG is False, as defence in depth.
+if settings.EXPOSE_API_DOCS:
+    urlpatterns += [
+        path('api/schema/', SpectacularAPIView.as_view(), name='schema'),
+        path('api/schema/swagger-ui/', SpectacularSwaggerView.as_view(url_name='schema'), name='swagger-ui'),
+        path('api/schema/redoc/', SpectacularRedocView.as_view(url_name='schema'), name='redoc'),
+    ]

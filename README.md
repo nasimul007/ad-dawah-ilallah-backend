@@ -26,5 +26,17 @@ ER Diagram link of the database: https://dbdiagram.io/d/Ad-Dawah-Ilallah-692181c
 - **Install dependencies:** `pip install -r requirements.txt`
 - **Setup .env:** `Create .env file and copy all variable from .env.example and put respective value`
 - **Database migrations:**` python manage.py migrate`
-- **Load initial data (optional):** `python manage.py loaddata import_data/*.json`
+- **Seed RBAC (required, idempotent):** `python manage.py seed_rbac` - creates the permission codes and the built-in `super_admin`, `institution_admin`, `instructor` and `student` roles. Runs automatically in the Docker entrypoint.
+- **Run tests:** `pip install -r requirements-dev.txt && pytest`
 - **Start the Django development server:** `python manage.py runserver`
+
+## Docker
+
+For running the full stack (Django + Postgres + Redis + Celery) in
+containers instead of a local virtualenv, see [`DOCKER_README.md`](DOCKER_README.md).
+In short:
+
+```bash
+cp .env.example .env   # fill in SECRET_KEY, DB_PASSWORD, etc. - see DOCKER_README.md
+docker compose up --build
+```

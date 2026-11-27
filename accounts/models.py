@@ -5,6 +5,9 @@ from django.utils.text import slugify
 from accounts.manager import UserManager
 from institutions.models import Institution
 
+SUPER_ADMIN_ROLE_CODE = "super_admin"
+STUDENT_ROLE_CODE = "student"
+
 
 class User(AbstractBaseUser, PermissionsMixin):
     # Core login field
@@ -55,6 +58,40 @@ class User(AbstractBaseUser, PermissionsMixin):
     def __str__(self):
         return f"{self.full_name} ({self.username})"
 
+    # ------------------------------------------------------------------
+    # RBAC resolution
+    #
+    # Roles are matched on their immutable `code` (e.g. "super_admin",
+    # "student"), never on the human-editable display `name`. Role and
+    # permission codes are loaded once per User instance (i.e. once per
+    # request) and cached, so permission checks don't issue a query each.
+    # Call `invalidate_rbac_cache()` after changing a user's roles in-process.
+    # ------------------------------------------------------------------
+
+    @property
+    def role_codes(self) -> frozenset:
+        cached = getattr(self, "_role_codes_cache", None)
+        if cached is None:
+            cached = frozenset(self.roles.values_list("code", flat=True))
+            self._role_codes_cache = cached
+        return cached
+
+    @property
+    def permission_codes(self) -> frozenset:
+        cached = getattr(self, "_permission_codes_cache", None)
+        if cached is None:
+            cached = frozenset(
+                Permission.objects.filter(roles__users=self)
+                .values_list("code", flat=True)
+                .distinct()
+            )
+            self._permission_codes_cache = cached
+        return cached
+
+    def invalidate_rbac_cache(self) -> None:
+        self.__dict__.pop("_role_codes_cache", None)
+        self.__dict__.pop("_permission_codes_cache", None)
+
     @property
     def is_super_admin(self) -> bool:
         """
@@ -64,7 +101,7 @@ class User(AbstractBaseUser, PermissionsMixin):
         if self.is_superuser:
             return True
 
-        return self.roles.filter(name="super_admin").exists()
+        return SUPER_ADMIN_ROLE_CODE in self.role_codes
 
     def has_permission_code(self, code: str) -> bool:
         """
@@ -77,10 +114,18 @@ class User(AbstractBaseUser, PermissionsMixin):
         if self.is_super_admin:
             return True
 
-        return self.roles.filter(permissions__code=code).exists()
+        return code in self.permission_codes
 
     def has_role_code(self, role_code: str) -> bool:
-        return self.roles.filter(name=role_code).exists()
+        return role_code in self.role_codes
+
+    def effective_permission_codes(self) -> list:
+        """All permission codes the user effectively holds (all, for super admins)."""
+        if not self.is_active:
+            return []
+        if self.is_super_admin:
+            return sorted(Permission.objects.values_list("code", flat=True))
+        return sorted(self.permission_codes)
 
 
 class Role(models.Model):
@@ -99,8 +144,11 @@ class Role(models.Model):
     )
 
     def save(self, *args, **kwargs):
-        # Auto-generate code from name
-        self.code = slugify(self.name).replace("-", "_")
+        # Derive the code from the name once, on creation. The code is the
+        # stable identifier the RBAC checks match on, so renaming a role
+        # ("Student" -> "Learner") must never change it.
+        if not self.code:
+            self.code = slugify(self.name).replace("-", "_")
         super().save(*args, **kwargs)
 
     def __str__(self):

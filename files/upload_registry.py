@@ -37,7 +37,9 @@ ATTACHMENT_PURPOSES = {
 
 
 def _is_admin(user) -> bool:
-    return bool(user and user.is_authenticated and (user.is_staff or user.is_superuser))
+    """Public-site (CMS) image uploads need the CONTENT_MANAGE permission."""
+    from accounts.permissions import can_manage_content
+    return can_manage_content(user)
 
 
 def _can_manage_courses(user) -> bool:

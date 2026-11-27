@@ -5,6 +5,7 @@ from files.views import (
     ConfirmUploadView,
     InitiateImageUploadView,
     ConfirmImageUploadView,
+    FileDownloadView,
 )
 
 urlpatterns = [
@@ -12,4 +13,5 @@ urlpatterns = [
     path("confirm-upload/<int:pk>/", ConfirmUploadView.as_view(), name="files-confirm-upload"),
     path("initiate-image-upload/", InitiateImageUploadView.as_view(), name="files-initiate-image-upload"),
     path("confirm-image-upload/", ConfirmImageUploadView.as_view(), name="files-confirm-image-upload"),
+    path("<int:pk>/download/", FileDownloadView.as_view(), name="files-download"),
 ]

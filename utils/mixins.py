@@ -8,7 +8,9 @@ class InstitutionScopedQuerySetMixin:
         qs = super().get_queryset()
         user = self.request.user
 
-        if user.is_superuser:
+        from accounts.scoping import is_platform_admin
+
+        if is_platform_admin(user):
             return qs
 
         if hasattr(qs.model, "institution_id"):

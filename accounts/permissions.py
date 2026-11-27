@@ -66,3 +66,38 @@ class HasPermissionCode(BasePermission):
 
         # default: require at least one
         return any(user.has_permission_code(code) for code in required_codes)
+
+
+# ---------------------------------------------------------------------------
+# Public-site content (news, activities, branches, landing-page courses) and
+# public registration-form responses. These replace `IsAdminUser`, which
+# keyed off `is_staff` - a Django-admin flag outside the RBAC system.
+# ---------------------------------------------------------------------------
+
+CONTENT_MANAGE_PERMISSION = "CONTENT_MANAGE"
+FORMS_VIEW_PERMISSION = "FORMS_VIEW"
+
+
+def can_manage_content(user) -> bool:
+    return bool(
+        user
+        and user.is_authenticated
+        and user.has_permission_code(CONTENT_MANAGE_PERMISSION)
+    )
+
+
+class CanManageContent(BasePermission):
+    message = "You do not have permission to manage site content."
+
+    def has_permission(self, request, view):
+        return can_manage_content(request.user)
+
+
+class CanViewFormResponses(BasePermission):
+    message = "You do not have permission to view form responses."
+
+    def has_permission(self, request, view):
+        user = request.user
+        return bool(
+            user and user.is_authenticated and user.has_permission_code(FORMS_VIEW_PERMISSION)
+        )

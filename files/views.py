@@ -1,3 +1,4 @@
+from django.http import HttpResponseRedirect
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -10,6 +11,7 @@ from files.serializers import (
     InitiateImageUploadSerializer,
     ConfirmImageUploadSerializer,
 )
+from files.access import can_attach_to_entity, can_download
 from files.upload_registry import ATTACHMENT_PURPOSES, IMAGE_PURPOSES, validate_mime
 from utils.r2_service import R2Service, build_key
 
@@ -24,6 +26,11 @@ class InitiateUploadView(APIView):
         data = serializer.validated_data
 
         purpose = ATTACHMENT_PURPOSES[data["used_for"]]
+        if not can_attach_to_entity(request.user, data["used_for"], data["entity_id"]):
+            return Response(
+                {"detail": "You cannot upload files for this item."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         if not validate_mime(data["content_type"], purpose.allowed_mime_prefixes):
             return Response(
                 {"detail": "File type not allowed for this upload."},
@@ -81,11 +88,42 @@ class ConfirmUploadView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        file_upload.file_url = r2.public_url(file_upload.storage_key)
+        # Attachments are private: no public URL is stored; reads go through
+        # FileDownloadView, which issues short-lived signed URLs.
         file_upload.status = FileUpload.STATUS_UPLOADED
-        file_upload.save(update_fields=["file_url", "status"])
+        file_upload.save(update_fields=["status"])
 
-        return Response(ConfirmUploadResponseSerializer(file_upload).data)
+        return Response(
+            ConfirmUploadResponseSerializer(file_upload, context={"request": request}).data
+        )
+
+
+class FileDownloadView(APIView):
+    """
+    GET /api/files/<id>/download/
+
+    Access-checked download of a private attachment: redirects to a
+    short-lived presigned R2 URL. Legacy rows stored with a local `file`
+    or an old public `file_url` are redirected to that URL instead.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        file_upload = FileUpload.objects.filter(pk=pk).first()
+        if file_upload is None or not can_download(request.user, file_upload):
+            # 404 for both, so file ids can't be probed.
+            return Response({"detail": "File not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if file_upload.storage_key and file_upload.status == FileUpload.STATUS_UPLOADED:
+            url = R2Service().generate_presigned_get(
+                file_upload.storage_key, filename=file_upload.original_filename
+            )
+            return HttpResponseRedirect(url)
+
+        legacy = file_upload.url
+        if legacy:
+            return HttpResponseRedirect(legacy)
+        return Response({"detail": "File not available."}, status=status.HTTP_404_NOT_FOUND)
 
 
 class InitiateImageUploadView(APIView):

@@ -4,7 +4,7 @@ Fund Management Models
 Handles fund accounts (branches) and transactions with approval workflow.
 """
 from decimal import Decimal
-from django.db import models
+from django.db import models, transaction as db_transaction
 from django.db.models import Sum, Q
 from django.core.validators import MinValueValidator
 from accounts.models import User
@@ -208,57 +208,98 @@ class Transaction(models.Model):
     def __str__(self):
         return f"{self.account.name} - {self.get_transaction_type_display()} {self.amount} ({self.status})"
     
-    def approve(self, approved_by: User, rejection_reason: str = None):
+    @staticmethod
+    def _can_approve(user) -> bool:
+        """Super admins, or users explicitly granted TRANSACTION_APPROVE."""
+        return bool(
+            getattr(user, "is_super_admin", False)
+            or (hasattr(user, "has_permission_code") and user.has_permission_code('TRANSACTION_APPROVE'))
+        )
+
+    def approve(self, approved_by: User):
         """
         Approve this transaction.
-        Only super admins can approve.
+        Requires super admin OR the TRANSACTION_APPROVE permission code
+        (matching the view-level check). Self-approval is blocked unless
+        the approver is a super admin (separation of duties). Locks the
+        row for the duration of the state transition so two concurrent
+        approvals can't both succeed.
         """
-        if not approved_by.is_super_admin:
-            raise ValueError("Only super admins can approve transactions")
-        
-        if self.status != TransactionStatus.PENDING:
-            raise ValueError(f"Cannot approve transaction with status: {self.status}")
-        
+        if not self._can_approve(approved_by):
+            raise ValueError("Only super admins or users with TRANSACTION_APPROVE permission can approve transactions")
+
+        if not approved_by.is_super_admin and self.created_by_id == approved_by.id:
+            raise ValueError("You cannot approve a transaction you created yourself")
+
         from django.utils import timezone
-        
-        self.status = TransactionStatus.APPROVED
-        self.approved_by = approved_by
-        self.approved_at = timezone.now()
-        self.rejection_reason = None
-        self.save(update_fields=['status', 'approved_by', 'approved_at', 'rejection_reason', 'updated_at'])
-    
+
+        with db_transaction.atomic():
+            locked = Transaction.objects.select_for_update().get(pk=self.pk)
+
+            if locked.status != TransactionStatus.PENDING:
+                raise ValueError(f"Cannot approve transaction with status: {locked.status}")
+
+            locked.status = TransactionStatus.APPROVED
+            locked.approved_by = approved_by
+            locked.approved_at = timezone.now()
+            locked.rejection_reason = None
+            locked.save(update_fields=['status', 'approved_by', 'approved_at', 'rejection_reason', 'updated_at'])
+
+        self.status = locked.status
+        self.approved_by = locked.approved_by
+        self.approved_at = locked.approved_at
+        self.rejection_reason = locked.rejection_reason
+
     def reject(self, rejected_by: User, reason: str):
         """
         Reject this transaction.
-        Only super admins can reject.
+        Requires super admin OR the TRANSACTION_APPROVE permission code
+        (matching the view-level check). Locks the row for the duration
+        of the state transition so two concurrent decisions can't both
+        succeed.
         """
-        if not rejected_by.is_super_admin:
-            raise ValueError("Only super admins can reject transactions")
-        
-        if self.status != TransactionStatus.PENDING:
-            raise ValueError(f"Cannot reject transaction with status: {self.status}")
-        
+        if not self._can_approve(rejected_by):
+            raise ValueError("Only super admins or users with TRANSACTION_APPROVE permission can reject transactions")
+
         from django.utils import timezone
-        
-        self.status = TransactionStatus.REJECTED
-        self.approved_by = rejected_by
-        self.approved_at = timezone.now()
-        self.rejection_reason = reason
-        self.save(update_fields=['status', 'approved_by', 'approved_at', 'rejection_reason', 'updated_at'])
-    
+
+        with db_transaction.atomic():
+            locked = Transaction.objects.select_for_update().get(pk=self.pk)
+
+            if locked.status != TransactionStatus.PENDING:
+                raise ValueError(f"Cannot reject transaction with status: {locked.status}")
+
+            locked.status = TransactionStatus.REJECTED
+            locked.approved_by = rejected_by
+            locked.approved_at = timezone.now()
+            locked.rejection_reason = reason
+            locked.save(update_fields=['status', 'approved_by', 'approved_at', 'rejection_reason', 'updated_at'])
+
+        self.status = locked.status
+        self.approved_by = locked.approved_by
+        self.approved_at = locked.approved_at
+        self.rejection_reason = locked.rejection_reason
+
     def cancel(self, cancelled_by: User):
         """
         Cancel a pending transaction.
-        Can be done by creator or super admin.
+        Can be done by creator or super admin. Locks the row for the
+        duration of the state transition so a concurrent approve/reject
+        can't race with the cancel.
         """
-        if self.status != TransactionStatus.PENDING:
-            raise ValueError(f"Cannot cancel transaction with status: {self.status}")
-        
         if not (cancelled_by.is_super_admin or cancelled_by == self.created_by):
             raise ValueError("Only creator or super admin can cancel transactions")
-        
-        self.status = TransactionStatus.CANCELLED
-        self.save(update_fields=['status', 'updated_at'])
+
+        with db_transaction.atomic():
+            locked = Transaction.objects.select_for_update().get(pk=self.pk)
+
+            if locked.status != TransactionStatus.PENDING:
+                raise ValueError(f"Cannot cancel transaction with status: {locked.status}")
+
+            locked.status = TransactionStatus.CANCELLED
+            locked.save(update_fields=['status', 'updated_at'])
+
+        self.status = locked.status
     
     @property
     def is_pending(self) -> bool:

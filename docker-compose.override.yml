@@ -1,0 +1,24 @@
+# Local development convenience only - docker-compose automatically merges
+# this over docker-compose.yml. It is NOT meant for production: it bind-mounts
+# the source tree over the image (so code edits are picked up without a
+# rebuild) and drops container restart policies down to a dev-friendly mode.
+#
+# To run the "clean" production-shaped stack without this file:
+#   docker compose -f docker-compose.yml up
+services:
+  web:
+    volumes:
+      - .:/app
+      - static_volume:/app/staticfiles
+      - media_volume:/app/media
+    environment:
+      - DEBUG=True
+
+  celery_worker:
+    volumes:
+      - .:/app
+      - media_volume:/app/media
+
+  celery_beat:
+    volumes:
+      - .:/app

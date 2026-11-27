@@ -1,150 +1,138 @@
 # Docker Setup for Ad Dawah Ilallah Backend
 
-This guide explains how to run the Django application using Docker and Docker Compose.
+This guide explains how to run the Django application, PostgreSQL, Redis, and
+Celery (worker + beat) using Docker Compose.
 
 ## Prerequisites
 
-- Docker installed on your system
-- Docker Compose installed on your system
+- Docker and the Docker Compose plugin (`docker compose ...`, not the old
+  standalone `docker-compose`) installed on your system.
 
-## Files Created
+## Files
 
-1. **Dockerfile** - Defines the Django application container
-2. **docker-compose.yml** - Orchestrates the Django app and PostgreSQL database
-3. **.dockerignore** - Excludes unnecessary files from the Docker build
+1. **Dockerfile** - multi-stage build (a `builder` stage compiles wheels, the
+   `runtime` stage is a slim image with no compiler, running as a non-root
+   `app` user). Ends by execing `gunicorn` behind `docker-entrypoint.sh`.
+2. **docker-entrypoint.sh** - runs at container *start* (not build time):
+   waits for Postgres to accept connections, runs `migrate --noinput`, runs
+   `collectstatic --noinput`, then `exec`s the container's `CMD` (gunicorn,
+   or the celery command) so `SIGTERM` reaches the actual process for clean
+   shutdowns/restarts.
+3. **docker-compose.yml** - the production-shaped stack: `db` (Postgres),
+   `redis`, `web` (gunicorn), `celery_worker`, `celery_beat`. No source
+   bind-mount - the image is what actually runs.
+4. **docker-compose.override.yml** - local dev convenience only. Compose
+   merges it automatically. It bind-mounts the repo over `/app` so code
+   edits show up without rebuilding. To run the stack *without* it (i.e.
+   the same shape as production):
+   ```bash
+   docker compose -f docker-compose.yml up --build
+   ```
+5. **.dockerignore** - keeps `venv/`, `.git/`, `staticfiles/`, `*.bak`, and
+   any `.env*` file (other than the tracked `.env.example`) out of the
+   build context/image.
 
-## Quick Start
+## Environment variables
 
-### 1. Build and Start the Containers
+`config/settings.py` reads everything from the environment - there are no
+hardcoded secrets. **`.env.example` is the authoritative list.** Copy it and
+fill in real values before running anything:
 
 ```bash
-docker-compose up --build
+cp .env.example .env
 ```
 
-This command will:
-- Build the Django application image
-- Start the PostgreSQL database container
-- Run database migrations automatically
-- Start the Django development server on port 8000
+Two things settings.py enforces that are easy to miss:
 
-### 2. Access the Application
+- **`SECRET_KEY` is required with no default.** The process refuses to boot
+  without it. Generate one with:
+  ```bash
+  python -c "from django.core.management.utils import get_random_secret_key as k; print(k())"
+  ```
+- **`DB_SSLMODE` defaults to `require`.** That's correct for a managed
+  Postgres (Neon/RDS/Azure) but a plain Postgres container in this compose
+  stack has no TLS listener and will refuse `require`. `docker-compose.yml`
+  already overrides this to `DB_SSLMODE=prefer` for the `web`/`celery_*`
+  services so the bundled `db` container works out of the box; if you point
+  this stack at a managed database instead, remove that override (or set it
+  back to `require` in your `.env`).
 
-Once the containers are running, access the application at:
+`env_file: .env` is set on every service, so all variables in `.env.example`
+(R2/S3 credentials, Turnstile, email, YouTube API, throttle rates, etc.)
+reach the containers - not just the `DB_*` ones.
+
+## Quick start
+
+```bash
+cp .env.example .env   # fill in SECRET_KEY, DB_PASSWORD, etc.
+docker compose up --build
+```
+
+This builds the image, starts `db` and `redis` (with healthchecks), then
+starts `web` once they're healthy. `web`'s entrypoint waits for Postgres,
+runs migrations (including `rest_framework_simplejwt.token_blacklist`, which
+is a **new app as of this settings.py revision - required on first deploy**
+even on an existing database), runs `collectstatic`, and execs gunicorn.
+`celery_worker` and `celery_beat` wait on `web`'s healthcheck before
+starting, so they don't touch the DB before migrations have run.
+
+Access:
 - **API**: http://localhost:8000
-- **Admin Panel**: http://localhost:8000/admin
+- **Admin panel**: http://localhost:8000/admin/
 
-### 3. Stop the Containers
-
+Stop:
 ```bash
-docker-compose down
+docker compose down
+# or, to also drop the named volumes (db data, static, media):
+docker compose down -v
 ```
 
-To stop and remove volumes (database data):
+## Common commands
+
 ```bash
-docker-compose down -v
+# Logs
+docker compose logs -f web
+docker compose logs -f celery_worker
+
+# Django management commands
+docker compose exec web python manage.py createsuperuser
+docker compose exec web python manage.py migrate
+docker compose exec web python manage.py shell
+
+# Postgres shell
+docker compose exec db psql -U ad_dawah -d ad_dawah
 ```
 
-## Environment Variables
+## Why collectstatic runs at container start, not build time
 
-The application uses environment variables from your `.env` file. The docker-compose.yml provides defaults:
-
-- `DB_NAME`: ad_dawah
-- `DB_USER`: ad_dawah
-- `DB_PASSWORD`: 123456
-- `DB_HOST`: db (automatically set to the database service)
-- `DB_PORT`: 5432
-
-You can override these by creating or modifying your `.env` file.
-
-## Common Commands
-
-### View Logs
-```bash
-# All services
-docker-compose logs -f
-
-# Specific service
-docker-compose logs -f web
-docker-compose logs -f db
-```
-
-### Run Django Management Commands
-```bash
-# Create superuser
-docker-compose exec web python manage.py createsuperuser
-
-# Make migrations
-docker-compose exec web python manage.py makemigrations
-
-# Run migrations
-docker-compose exec web python manage.py migrate
-
-# Collect static files
-docker-compose exec web python manage.py collectstatic
-```
-
-### Access Django Shell
-```bash
-docker-compose exec web python manage.py shell
-```
-
-### Access PostgreSQL Database
-```bash
-docker-compose exec db psql -U ad_dawah -d ad_dawah
-```
-
-### Rebuild Containers
-```bash
-docker-compose up --build
-```
-
-## Production Considerations
-
-For production deployment, you should:
-
-1. **Update settings.py**:
-   - Set `DEBUG = False`
-   - Configure `ALLOWED_HOSTS`
-   - Use environment variables for `SECRET_KEY`
-   - Remove SSL requirement from database if not needed
-
-2. **Use a production server**:
-   - Replace `runserver` with Gunicorn or uWSGI
-   - Add Nginx as a reverse proxy
-
-3. **Security**:
-   - Use strong passwords
-   - Enable SSL/TLS
-   - Configure proper firewall rules
-
-4. **Database**:
-   - Use managed PostgreSQL service or configure backups
-   - Remove the database port exposure if not needed externally
+The old Dockerfile ran `collectstatic` during `docker build` with `|| true`,
+silently swallowing failures. That approach is no longer possible anyway:
+`config/settings.py` now calls `config('SECRET_KEY')` with no default, so any
+management command - including `collectstatic` - raises immediately if
+`SECRET_KEY` isn't set, and it deliberately isn't available at build time.
+Rather than inject a throwaway build-time `SECRET_KEY` just to keep
+`collectstatic` at build time, `docker-entrypoint.sh` runs it at container
+start (after `.env`/`env_file` values are actually present) and lets it fail
+loudly (no `|| true`) - a broken static pipeline should stop the container
+from serving traffic, not disappear into build logs.
 
 ## Volumes
 
-The docker-compose setup creates three volumes:
-
-- `postgres_data`: Persists database data
-- `static_volume`: Stores Django static files
-- `media_volume`: Stores user-uploaded media files
+- `postgres_data` - Postgres data directory
+- `static_volume` - collected static files (mounted at `/app/staticfiles`,
+  matching `STATIC_ROOT`), served by WhiteNoise
+- `media_volume` - user-uploaded media (mounted at `/app/media`)
 
 ## Troubleshooting
 
-### Database Connection Issues
-If the web service can't connect to the database, ensure:
-- The database service is healthy: `docker-compose ps`
-- Check logs: `docker-compose logs db`
+**Web can't reach the database** - check `docker compose ps` for `db`
+health, and `docker compose logs db`. Also check `DB_SSLMODE`: if you've
+pointed this stack at a real managed database, `require` is correct; against
+the bundled `db` container it must be `prefer` or `disable`.
 
-### Port Already in Use
-If port 8000 or 5432 is already in use, modify the port mappings in `docker-compose.yml`:
-```yaml
-ports:
-  - "8001:8000"  # Change host port
-```
+**Container exits immediately on first boot** - almost always a missing
+`SECRET_KEY`, `DB_PASSWORD`, or other required value in `.env`. Check
+`docker compose logs web`.
 
-### Permission Issues
-If you encounter permission issues with volumes on Linux:
-```bash
-sudo chown -R $USER:$USER media static
-```
+**Port already in use** - change the host side of the port mapping in
+`docker-compose.yml`, e.g. `"8001:8000"`.

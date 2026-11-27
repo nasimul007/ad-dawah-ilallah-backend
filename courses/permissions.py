@@ -1,13 +1,34 @@
 from rest_framework.permissions import BasePermission, SAFE_METHODS
 
+from accounts.scoping import is_platform_admin
+
+COURSE_MANAGE_PERMISSION = "COURSES_MANAGE"
+
 
 def _is_admin(user) -> bool:
-    """True for superusers, staff, or users with the super_admin role."""
-    if user.is_superuser or user.is_staff:
+    """
+    True for users who manage course content: platform admins (superuser /
+    super_admin role) and holders of the COURSES_MANAGE permission.
+
+    Course managers are still confined to their own institution - see
+    `_can_manage_course()` and the viewsets' get_queryset().
+    `is_staff` deliberately grants nothing here: it only controls access to
+    the Django admin site, not the RBAC-governed API.
+    """
+    if not user or not user.is_authenticated:
+        return False
+    return is_platform_admin(user) or user.has_permission_code(COURSE_MANAGE_PERMISSION)
+
+
+def _can_manage_course(user, course) -> bool:
+    if is_platform_admin(user):
         return True
-    if hasattr(user, "is_super_admin") and user.is_super_admin:
-        return True
-    return False
+    return (
+        user.has_permission_code(COURSE_MANAGE_PERMISSION)
+        and course is not None
+        and user.institution_id is not None
+        and course.institution_id == user.institution_id
+    )
 
 
 def _has_active_enrollment(user, course_id: int) -> bool:
@@ -23,24 +44,29 @@ def _has_active_enrollment(user, course_id: int) -> bool:
     ).exists()
 
 
+def _course_for(obj):
+    """Resolve the academics.Course for a Module or CourseContent."""
+    if hasattr(obj, "module"):
+        return obj.module.course
+    return getattr(obj, "course", None)
+
+
 class IsActiveEnrolledOrAdmin(BasePermission):
     """
     Permission for Module / CourseContent endpoints.
 
-    - Admin / staff / super_admin → full access (all HTTP methods).
+    - Course managers (COURSES_MANAGE) → full access to courses of their own
+      institution; platform admins → everything.
     - Students:
         - Write methods (POST/PUT/PATCH/DELETE) → 403, always.
         - Safe methods (GET/HEAD/OPTIONS):
             - For list endpoints: must pass ?course=<id> and be actively
               enrolled in that course.
             - For detail endpoints: enrollment is checked against the
-              object's course (resolved via object.course_id or
-              object.module.course_id).
+              object's course.
     """
 
     message = "You must be actively enrolled in this course to access this content."
-
-    # ──────────────────── has_permission (list / non-object actions) ─────────
 
     def has_permission(self, request, view):
         user = request.user
@@ -48,6 +74,9 @@ class IsActiveEnrolledOrAdmin(BasePermission):
             return False
 
         if _is_admin(user):
+            # Institution ownership of the target course is enforced on the
+            # object (update/delete), in get_queryset (reads) and in the
+            # viewsets' perform_create (creates).
             return True
 
         # Students cannot write
@@ -55,7 +84,6 @@ class IsActiveEnrolledOrAdmin(BasePermission):
             self.message = "You do not have permission to perform this action."
             return False
 
-        # For list endpoints, validate via ?course=<id>
         course_id = request.query_params.get("course", None)
         if course_id:
             try:
@@ -63,32 +91,34 @@ class IsActiveEnrolledOrAdmin(BasePermission):
             except (ValueError, TypeError):
                 return False
 
-        # For detail endpoints (retrieve/contents action), defer to has_object_permission
-        return True
+        module_id = request.query_params.get("module", None)
+        if module_id:
+            from courses.models import Module
+            try:
+                module = Module.objects.only("course_id").get(pk=int(module_id))
+            except (Module.DoesNotExist, ValueError, TypeError):
+                return False
+            return _has_active_enrollment(user, module.course_id)
 
-    # ──────────────────── has_object_permission (detail / action views) ──────
+        # Detail endpoints defer to has_object_permission; get_queryset()
+        # independently constrains non-admins to enrolled content.
+        return True
 
     def has_object_permission(self, request, view, obj):
         user = request.user
+        course = _course_for(obj)
 
         if _is_admin(user):
-            return True
+            if _can_manage_course(user, course):
+                return True
+            self.message = "This course belongs to another institution."
+            return False
 
         if request.method not in SAFE_METHODS:
             return False
 
-        # Resolve course_id from the object
-        course_id = None
-        if hasattr(obj, "course_id"):          # Module
-            course_id = obj.course_id
-        elif hasattr(obj, "module"):            # CourseContent
-            try:
-                course_id = obj.module.course_id
-            except Exception:
-                pass
-
-        if course_id is None:
+        if course is None:
             self.message = "Could not determine the course for this resource."
             return False
 
-        return _has_active_enrollment(user, course_id)
+        return _has_active_enrollment(user, course.pk)

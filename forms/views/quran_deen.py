@@ -1,5 +1,8 @@
 from rest_framework import viewsets
-from rest_framework.permissions import AllowAny, IsAdminUser
+from rest_framework.permissions import AllowAny
+
+from accounts.permissions import CanViewFormResponses
+from rest_framework.throttling import ScopedRateThrottle
 from forms.models import QuranAndDeenCourse
 from forms.serializers import QuranAndDeenCourseSerializer
 
@@ -19,7 +22,17 @@ class QuranAndDeenCourseViewSet(viewsets.ModelViewSet):
         if self.action == "create":
             permission_classes = [AllowAny]
         else:
-            permission_classes = [IsAdminUser]
+            permission_classes = [CanViewFormResponses]
         return [permission() for permission in permission_classes]
+
+    def get_throttles(self):
+        """
+        Public POSTs get a shared spam-protection throttle scope; other
+        (admin-only) actions are unthrottled.
+        """
+        if self.action == "create":
+            self.throttle_scope = "public_form"
+            return [ScopedRateThrottle()]
+        return super().get_throttles()
 
 

@@ -21,7 +21,12 @@ class InitiateUploadSerializer(serializers.Serializer):
 
 
 class ConfirmUploadResponseSerializer(serializers.ModelSerializer):
-    url = serializers.CharField(read_only=True)
+    # Access-checked download endpoint, never the raw storage URL.
+    url = serializers.SerializerMethodField()
+
+    def get_url(self, obj):
+        from files.urls_helpers import file_download_url
+        return file_download_url(self.context.get("request"), obj.pk)
 
     class Meta:
         model = FileUpload

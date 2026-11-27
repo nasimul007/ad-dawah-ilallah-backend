@@ -202,38 +202,53 @@ class TransactionViewSet(viewsets.ModelViewSet):
     def approve(self, request, pk=None):
         """
         Approve or reject a transaction.
-        Only super admins can perform this action.
+        Only super admins, or users holding TRANSACTION_APPROVE, can
+        perform this action. Actual state-transition + locking lives in
+        Transaction.approve()/reject() so a concurrent request can't race
+        past the PENDING check.
         """
-        transaction = self.get_object()
-        
+        txn = self.get_object()
+
         # Check permission - super admin or TRANSACTION_APPROVE permission
         if not (request.user.is_super_admin or request.user.has_permission_code('TRANSACTION_APPROVE')):
             return Response(
                 {'error': 'Only super admins or users with TRANSACTION_APPROVE permission can approve/reject transactions'},
                 status=status.HTTP_403_FORBIDDEN
             )
-        
-        # Validate transaction state
-        if transaction.status != TransactionStatus.PENDING:
+
+        # Cheap pre-check for a fast 400 (the model re-checks under lock,
+        # which is the authoritative check against races).
+        if txn.status != TransactionStatus.PENDING:
             return Response(
-                {'error': f'Cannot modify transaction with status: {transaction.status}'},
+                {'error': f'Cannot modify transaction with status: {txn.status}'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
+
         serializer = TransactionApprovalSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        
+
         action_type = serializer.validated_data['action']
         rejection_reason = serializer.validated_data.get('rejection_reason', '')
-        
+
+        # Separation of duties: block self-approval unless super admin.
+        if (
+            action_type == 'approve'
+            and not request.user.is_super_admin
+            and txn.created_by_id == request.user.id
+        ):
+            return Response(
+                {'error': 'You cannot approve a transaction you created yourself'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
         try:
             if action_type == 'approve':
-                transaction.approve(request.user)
+                txn.approve(request.user)
             elif action_type == 'reject':
-                transaction.reject(request.user, rejection_reason)
-            
+                txn.reject(request.user, rejection_reason)
+
             return Response(
-                TransactionSerializer(transaction).data,
+                TransactionSerializer(txn).data,
                 status=status.HTTP_200_OK
             )
         except ValueError as e:
@@ -250,25 +265,25 @@ class TransactionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
         """Cancel a pending transaction"""
-        transaction = self.get_object()
-        
-        if transaction.status != TransactionStatus.PENDING:
+        txn = self.get_object()
+
+        if txn.status != TransactionStatus.PENDING:
             return Response(
-                {'error': f'Cannot cancel transaction with status: {transaction.status}'},
+                {'error': f'Cannot cancel transaction with status: {txn.status}'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        
+
         # Check permissions
-        if not (request.user.is_super_admin or request.user == transaction.created_by):
+        if not (request.user.is_super_admin or request.user == txn.created_by):
             return Response(
                 {'error': 'Only creator or super admin can cancel transactions'},
                 status=status.HTTP_403_FORBIDDEN
             )
-        
+
         try:
-            transaction.cancel(request.user)
+            txn.cancel(request.user)
             return Response(
-                TransactionSerializer(transaction).data,
+                TransactionSerializer(txn).data,
                 status=status.HTTP_200_OK
             )
         except ValueError as e:
@@ -295,6 +310,9 @@ class TransactionViewSet(viewsets.ModelViewSet):
             status=TransactionStatus.PENDING
         ).order_by('-created_at')
         
+        page = self.paginate_queryset(pending_transactions)
+        if page is not None:
+            return self.get_paginated_response(TransactionListSerializer(page, many=True).data)
         serializer = TransactionListSerializer(pending_transactions, many=True)
         return Response(serializer.data)
     
@@ -310,6 +328,9 @@ class TransactionViewSet(viewsets.ModelViewSet):
             created_by=request.user
         ).order_by('-created_at')
         
+        page = self.paginate_queryset(my_transactions)
+        if page is not None:
+            return self.get_paginated_response(TransactionListSerializer(page, many=True).data)
         serializer = TransactionListSerializer(my_transactions, many=True)
         return Response(serializer.data)
     
